@@ -22,9 +22,18 @@ import struct
 import subprocess
 import sys
 import termios
+import time
 import tty
 from dataclasses import dataclass
 from typing import Optional
+
+
+def tlog(msg: str) -> None:
+    try:
+        with open("tchrome.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 from PIL import Image
 import websockets
@@ -449,7 +458,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "  macOS:         brew install --cask google-chrome\n"
                 "Or download Google Chrome: https://www.google.com/chrome/"
             )
+        tlog(f"launching browser: {chrome} url={self.args.url}")
         self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._tmpdir, no_sandbox=self.args.no_sandbox)
+        tlog(f"browser devtools: {browser_ws_url}")
 
         # Discover page target via HTTP /json/list endpoint
         u = urllib.parse.urlparse(browser_ws_url)
@@ -490,6 +501,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self.cdp = CDP(page_ws_url)
         await self.cdp.connect()
         self.session_id = None
+        tlog(f"cdp connected: {page_ws_url}")
 
         async def send(method, params=None):
             return await self.cdp.send(method, params)
@@ -510,6 +522,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         })
         nav_url = self._prepare_nav_url(self.args.url)
         self._nav_url = nav_url
+        tlog(f"navigate: {nav_url}")
         await self.send("Page.navigate", {"url": nav_url})
         self._screencast = False
         try:
@@ -521,9 +534,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "everyNthFrame": 1,
             })
             self._screencast = True
+            tlog("screencast started")
         except Exception as e:
             sys.stderr.write(f"Screencast unavailable ({e}), falling back to screenshot polling\n")
             sys.stderr.flush()
+            tlog(f"screencast unavailable, screenshot fallback: {e}")
             asyncio.create_task(self._screenshot_loop())
 
     async def _on_cdp_event(self, msg: dict) -> None:
@@ -695,6 +710,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 f.write("\n".join(found))
         except Exception:
             pass
+        tlog(f"video detect: {len(found)} url={self.url}")
+        for u in found[:10]:
+            tlog(f"  video: {u}")
         return found
 
     # --- input handling ------------------------------------------------------
@@ -732,6 +750,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 col = m.get("col", 0)
                 qr = getattr(self, "_status_quit_range", None)
                 if qr and qr[0] <= col <= qr[1]:
+                    tlog("quit via status bar click")
                     self.running = False
                     return
                 yr = getattr(self, "_status_yt_range", None)
@@ -776,6 +795,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def _handle_key(self, key: str) -> None:
         if key == "\x11":  # Ctrl-Q
+            tlog("quit via Ctrl-Q")
             self.running = False
             return
         if not self.cdp:
@@ -995,13 +1015,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self._download_task and not self._download_task.done():
             self.status_msg = "yt-dlp: download already running"
             self._refresh_status()
+            tlog("download requested but already running")
             return
         ytdlp = shutil.which("yt-dlp") or shutil.which("youtube-dl")
         if not ytdlp:
             self.status_msg = "yt-dlp: not installed"
             self._refresh_status()
+            tlog("download failed: yt-dlp not installed")
             return
         os.makedirs("downloads", exist_ok=True)
+        tlog(f"download requested: explicit={url} candidates={len(self.video_urls)} page={self.url}")
 
         async def _pick_closest_720(candidates: list[str]) -> str:
             # Probe candidate resolutions in parallel and pick closest to 720p.
@@ -1056,16 +1079,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self.status_msg = "yt-dlp: selecting 720p..."
             self._refresh_status()
             target = await _pick_closest_720(candidates) if len(candidates) > 1 else candidates[0]
+            tlog(f"download target selected: {target}")
 
             attempt = 0
             while self.running:
                 if self.url != page_url:
                     self.status_msg = "yt-dlp: cancelled (page navigated)"
                     self._refresh_status()
+                    tlog(f"download cancelled before attempt: page navigated {page_url} -> {self.url}")
                     return
                 attempt += 1
                 self.status_msg = f"yt-dlp: starting... (attempt {attempt})"
                 self._refresh_status()
+                tlog(f"download attempt {attempt} target={target}")
                 try:
                     cmds = [
                         [ytdlp, "-S", "res:720", "-f", "bestvideo*+bestaudio/best",
@@ -1092,8 +1118,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                                     await proc.wait()
                                 except Exception:
                                     pass
+                                try:
+                                    with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                                        lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} attempt {attempt} cancelled ===\n")
+                                        lf.write(f"URL: {target}\nCommand: {' '.join(cmd)}\n")
+                                except Exception:
+                                    pass
                                 self.status_msg = "yt-dlp: cancelled (page navigated)"
                                 self._refresh_status()
+                                tlog(f"download cancelled (page navigated) attempt {attempt} target={target}")
                                 return
                             line = await proc.stdout.readline()
                             if not line:
@@ -1105,23 +1138,37 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                                 self.status_msg = f"yt-dlp: {m.group(1)}%"
                                 self._refresh_status()
                         rc = await proc.wait()
+                        log_text = "\n".join(output_lines[-200:])
+                        try:
+                            with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                                status = "ok" if rc == 0 else f"rc={rc}"
+                                lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} attempt {attempt} {status} ===\n")
+                                lf.write(f"URL: {target}\n")
+                                lf.write("Command: " + " ".join(cmd) + "\n")
+                                lf.write(log_text + "\n")
+                        except Exception:
+                            pass
+                        try:
+                            with open("tchrome.log", "a", encoding="utf-8") as lf:
+                                status = "ok" if rc == 0 else f"rc={rc}"
+                                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} yt-dlp attempt {attempt} {status} url={target}\n")
+                                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} yt-dlp cmd: {' '.join(cmd)}\n")
+                                for ol in output_lines[-200:]:
+                                    lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} yt-dlp> {ol}\n")
+                        except Exception:
+                            pass
                         if rc == 0:
                             self.status_msg = "yt-dlp: done"
                             self._refresh_status()
+                            tlog(f"download success attempt {attempt} target={target}")
                             return
                         err = f"failed ({rc})"
-                        try:
-                            with open("yt-dlp.log", "a", encoding="utf-8") as lf:
-                                lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} attempt {attempt} rc={rc} ===\n")
-                                lf.write(f"URL: {target}\n")
-                                lf.write("Command: " + " ".join(cmd) + "\n")
-                                lf.write("\n".join(output_lines[-200:]) + "\n")
-                        except Exception:
-                            pass
+                        tlog(f"download failed attempt {attempt} rc={rc} target={target}")
                         # if 720p-preferred failed, try fallback format in same attempt
                         if cmd is cmds[0]:
                             self.status_msg = "yt-dlp: 720p unavailable, trying any size..."
                             self._refresh_status()
+                            tlog(f"download fallback to any size attempt {attempt} target={target}")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -1137,6 +1184,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 if attempt >= 3:
                     self.status_msg = f"yt-dlp: {err}, gave up after 3 attempts"
                     self._refresh_status()
+                    tlog(f"download gave up after 3 attempts target={target} err={err}")
                     return
                 for remaining in range(10, 0, -1):
                     if not self.running:
@@ -1165,6 +1213,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 pass
 
     async def run(self) -> None:
+        tlog(f"run start url={self.args.url}")
         if not shutil.which("img2sixel"):
             raise RuntimeError(
                 "img2sixel not found. Install libsixel to render SIXEL graphics.\n"
@@ -1174,6 +1223,31 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "  Arch:          sudo pacman -S libsixel\n"
                 "  macOS:         brew install libsixel"
             )
+        warnings = []
+        ytdlp_bin = shutil.which("yt-dlp") or shutil.which("youtube-dl")
+        if not ytdlp_bin:
+            warnings.append("yt-dlp not found; video downloads disabled. Install: https://github.com/yt-dlp/yt-dlp#installation")
+        else:
+            try:
+                r = subprocess.run([ytdlp_bin, "--version"], capture_output=True, text=True, timeout=5)
+                ver = r.stdout.strip().splitlines()[0].strip() if r.stdout else ""
+                m = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})", ver)
+                if m:
+                    from datetime import date
+                    vdate = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    age = (date.today() - vdate).days
+                    if age > 90:
+                        warnings.append(f"yt-dlp is out of date ({ver}, {age} days old). Update: {ytdlp_bin} -U")
+            except Exception:
+                pass
+        if not shutil.which("deno"):
+            warnings.append("deno not found; YouTube downloads may fail (403/JS runtime). Install: https://deno.land/#installation")
+        for w in warnings:
+            tlog(f"warning: {w}")
+            sys.stderr.write(f"Warning: {w}\n")
+        if warnings:
+            sys.stderr.flush()
+            time.sleep(1.5)
         self.term.enter()
         try:
             await self.setup_browser()
