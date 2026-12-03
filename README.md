@@ -1,5 +1,7 @@
 # tchrome
 
+![tchrome](tchrome.png)
+
 ## Quickstart (Docker)
 
 Run in a SIXEL-capable terminal:
