@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""
+tchrome - text-based Chromium browser for sixel terminals.
+
+Renders a headless Chromium session into the terminal using sixel graphics.
+Input (keyboard/mouse) is forwarded over CDP.
+
+Inspired by https://github.com/emchan/vnt (VNC->sixel) and brow6el.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import tty
+from dataclasses import dataclass
+from typing import Optional
+
+from PIL import Image
+import websockets
+
+
+# --- ANSI / terminal control -------------------------------------------------
+
+ESC = "\x1b"
+BEL = "\x07"
+
+
+def esc(seq: str) -> bytes:
+    return (ESC + seq).encode("ascii")
+
+
+@dataclass
+class TermSize:
+    rows: int
+    cols: int
+    pixel_w: int
+    pixel_h: int
+    cell_w: int
+    cell_h: int
+
+
+def query_terminal_size(fd: int, cell_override: Optional[tuple[int, int]] = None) -> TermSize:
+    # TIOCGWINSZ: rows, cols, xpixel, ypixel
+    try:
+        rows, cols, xpix, ypix = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8))
+    except Exception:
+        sz = shutil.get_terminal_size((80, 24))
+        rows, cols, xpix, ypix = sz.lines, sz.columns, 0, 0
+
+    if rows <= 0:
+        rows = 24
+    if cols <= 0:
+        cols = 80
+
+    if cell_override:
+        cw, ch = cell_override
+    elif xpix > 0 and ypix > 0 and cols > 0 and rows > 0:
+        cw = max(1, xpix // cols)
+        ch = max(1, ypix // rows)
+    else:
+        # Fallback when terminal reports no pixel size; override via --cell-size.
+        cw, ch = 10, 20
+
+    pixel_w = cols * cw if xpix <= 0 else xpix
+    pixel_h = rows * ch if ypix <= 0 else ypix
+    # Ensure consistency
+    cw = max(1, pixel_w // cols)
+    ch = max(1, pixel_h // rows)
+    return TermSize(rows=rows, cols=cols, pixel_w=pixel_w, pixel_h=pixel_h, cell_w=cw, cell_h=ch)
+
+
+class Terminal:
+    def __init__(self, fd: int = 0, out_fd: int = 1, cell_override=None):
+        self.fd = fd
+        self.out_fd = out_fd
+        self.cell_override = cell_override
+        self.orig_termios = None
+        self.size = query_terminal_size(fd, cell_override)
+
+    def write(self, data: bytes) -> None:
+        os.write(self.out_fd, data)
+
+    def write_str(self, s: str) -> None:
+        self.write(s.encode("utf-8", errors="replace"))
+
+    def enter(self) -> None:
+        self.orig_termios = termios.tcgetattr(self.fd)
+        tty.setraw(self.fd)
+        # Alternate screen, hide cursor, enable mouse (SGR + button events + motion),
+        # DECSDM reset (sixel display mode: image at cursor position, no scroll),
+        # shared palette (DEC mode 1070 reset = shared), clear screen.
+        self.write(
+            esc("[?1049h")  # alt screen
+            + esc("[?25l")  # hide cursor
+            + esc("[?1000h")  # mouse button
+            + esc("[?1002h")  # button-event motion
+            + esc("[?1006h")  # SGR mouse
+            + esc("[?80l")   # DECSDM reset: sixel display mode (no scroll)
+            + esc("[?1070l") # shared sixel palette
+            + esc("[2J")
+            + esc("[H")
+        )
+        self.flush()
+
+    def leave(self) -> None:
+        try:
+            self.write(
+                esc("[?1006l")
+                + esc("[?1002l")
+                + esc("[?1000l")
+                + esc("[?25h")
+                + esc("[?1049l")
+                + esc("[0m")
+            )
+            self.flush()
+        finally:
+            if self.orig_termios is not None:
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.orig_termios)
+
+    def flush(self) -> None:
+        try:
+            os.fsync(self.out_fd)
+        except OSError:
+            pass
+
+    def refresh_size(self) -> TermSize:
+        self.size = query_terminal_size(self.fd, self.cell_override)
+        return self.size
+
+    def move_to(self, row1: int, col1: int) -> None:
+        self.write(esc(f"[{max(1,row1)};{max(1,col1)}H"))
+
+    def clear(self) -> None:
+        self.write(esc("[2J") + esc("[H"))
+
+
+# --- Sixel encoding ----------------------------------------------------------
+
+def encode_sixel_png(png_bytes: bytes) -> bytes:
+    """Encode PNG bytes to a sixel DCS sequence using img2sixel."""
+    # img2sixel reads stdin with '-'
+    p = subprocess.run(
+        ["img2sixel", "-"],
+        input=png_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"img2sixel failed: {p.stderr.decode('utf-8', 'replace')[:200]}")
+    return p.stdout
+
+
+# --- CDP client --------------------------------------------------------------
+
+class CDP:
+    def __init__(self, ws_url: str):
+        self.ws_url = ws_url
+        self.ws = None
+        self._id = 0
+        self._pending: dict[int, asyncio.Future] = {}
+        self._listeners: list = []
+        self._recv_task: Optional[asyncio.Task] = None
+
+    async def connect(self) -> None:
+        self.ws = await websockets.connect(self.ws_url, max_size=32 * 1024 * 1024)
+        self._recv_task = asyncio.create_task(self._recv_loop())
+
+    async def close(self) -> None:
+        if self._recv_task:
+            self._recv_task.cancel()
+            try:
+                await self._recv_task
+            except Exception:
+                pass
+        if self.ws:
+            await self.ws.close()
+
+    async def _recv_loop(self) -> None:
+        assert self.ws
+        try:
+            async for raw in self.ws:
+                msg = json.loads(raw)
+                if "id" in msg:
+                    fut = self._pending.pop(msg["id"], None)
+                    if fut and not fut.done():
+                        if "error" in msg:
+                            fut.set_exception(RuntimeError(str(msg["error"])))
+                        else:
+                            fut.set_result(msg.get("result", {}))
+                else:
+                    for cb in list(self._listeners):
+                        try:
+                            r = cb(msg)
+                            if asyncio.iscoroutine(r):
+                                asyncio.create_task(r)
+                        except Exception:
+                            pass
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(e)
+
+    def on_event(self, cb) -> None:
+        self._listeners.append(cb)
+
+    async def send(self, method: str, params: Optional[dict] = None) -> dict:
+        assert self.ws
+        self._id += 1
+        msg_id = self._id
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = fut
+        payload = {"id": msg_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        await self.ws.send(json.dumps(payload))
+        return await fut
+
+
+# --- Chromium launcher -------------------------------------------------------
+
+async def launch_chromium(chrome: str, url: str, user_data_dir: str, no_sandbox: bool = False) -> tuple[subprocess.Popen, str]:
+    args = [
+        chrome,
+        "--headless=new",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--disable-extensions",
+    ]
+    if no_sandbox:
+        args += ["--no-sandbox", "--disable-dev-shm-usage"]
+    args += [f"--user-data-dir={user_data_dir}", "about:blank"]
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ws_url = None
+    stderr_lines = []
+    # Read stderr lines until we find DevTools endpoint
+    import time
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        line = proc.stderr.readline()
+        if not line:
+            if proc.poll() is not None:
+                out = proc.stdout.read().decode("utf-8", "replace")
+                err = "".join(stderr_lines)
+                raise RuntimeError(
+                    f"Chromium exited early (code {proc.returncode}).\nstdout:\n{out}\nstderr:\n{err}"
+                )
+            await asyncio.sleep(0.05)
+            continue
+        text = line.decode("utf-8", "replace")
+        stderr_lines.append(text)
+        s = text.strip()
+        if "DevTools listening on" in s:
+            ws_url = s.split("DevTools listening on", 1)[1].strip()
+            break
+    if not ws_url:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+        err = "".join(stderr_lines)
+        raise RuntimeError(f"Could not find DevTools websocket URL. Chromium stderr:\n{err}")
+    return proc, ws_url
+
+
+# --- Input decoding ----------------------------------------------------------
+
+# Minimal terminal key parser -> (cdp_key, cdp_text, cdp_code) or special actions
+SPECIAL_KEYS = {
+    "\r": ("Enter", "\r", "Enter"),
+    "\n": ("Enter", "\r", "Enter"),
+    "\x7f": ("Backspace", "", "Backspace"),
+    "\b": ("Backspace", "", "Backspace"),
+    "\t": ("Tab", "\t", "Tab"),
+    "\x1b[A": ("ArrowUp", "", "ArrowUp"),
+    "\x1b[B": ("ArrowDown", "", "ArrowDown"),
+    "\x1b[C": ("ArrowRight", "", "ArrowRight"),
+    "\x1b[D": ("ArrowLeft", "", "ArrowLeft"),
+    "\x1b[H": ("Home", "", "Home"),
+    "\x1b[F": ("End", "", "End"),
+    "\x1b[5~": ("PageUp", "", "PageUp"),
+    "\x1b[6~": ("PageDown", "", "PageDown"),
+    "\x1b[3~": ("Delete", "", "Delete"),
+    "\x1b[2~": ("Insert", "", "Insert"),
+}
+
+
+def decode_sgr_mouse(seq: str):
+    # seq like 'ESC[<0;col;rowM' or 'm'
+    # returns (button, col, row, pressed, motion, wheel)
+    if not seq.startswith("\x1b[<"):
+        return None
+    body = seq[3:]
+    if not body:
+        return None
+    final = body[-1]
+    if final not in "Mm":
+        return None
+    parts = body[:-1].split(";")
+    if len(parts) != 3:
+        return None
+    try:
+        cb = int(parts[0])
+        col = int(parts[1])
+        row = int(parts[2])
+    except ValueError:
+        return None
+    pressed = final == "M"
+    motion = bool(cb & 32)
+    wheel = bool(cb & 64)
+    btn = cb & 3
+    # SGR: 0=left,1=middle,2=right,3=release/move-no-btn; wheel adds 64
+    return {"cb": cb, "btn": btn, "col": col, "row": row, "pressed": pressed, "motion": motion, "wheel": wheel}
+
+
+# --- Main browser app --------------------------------------------------------
+
+class BrowserApp:
+    def __init__(self, args):
+        self.args = args
+        self.term = Terminal(cell_override=args.cell_size)
+        self.cdp: Optional[CDP] = None
+        self.chrome_proc: Optional[subprocess.Popen] = None
+        self.viewport_w = 800
+        self.viewport_h = 600
+        self.img_origin_x = 0  # pixels, top-left of image in terminal
+        self.img_origin_y = 0
+        self.img_w = 800
+        self.img_h = 600
+        self.status_rows = 0 if args.no_status else 1
+        self.running = True
+        self.frame_lock = asyncio.Lock()
+        self.last_frame_bytes: Optional[bytes] = None
+        self.needs_redraw = True
+        self.url = args.url
+        self.title = ""
+        self.mouse_btn_down = False
+        self.debug_mouse = args.debug_mouse
+
+    def compute_layout(self) -> None:
+        ts = self.term.size
+        avail_pixel_h = ts.pixel_h - (self.status_rows * ts.cell_h)
+        avail_pixel_w = ts.pixel_w
+        if avail_pixel_h < 64:
+            avail_pixel_h = ts.pixel_h
+            self.status_rows = 0
+        self.viewport_w = max(64, avail_pixel_w)
+        self.viewport_h = max(64, avail_pixel_h)
+        self.img_w = self.viewport_w
+        self.img_h = self.viewport_h
+        self.img_origin_x = 0
+        self.img_origin_y = 0
+        try:
+            with open("/tmp/tchrome-layout.log", "a") as f:
+                f.write(
+                    f"layout term={ts.cols}x{ts.rows} cells "
+                    f"px={ts.pixel_w}x{ts.pixel_h} cell={ts.cell_w}x{ts.cell_h} "
+                    f"viewport={self.viewport_w}x{self.viewport_h}\n"
+                )
+        except Exception:
+            pass
+
+
+    def _prepare_nav_url(self, url: str) -> str:
+        """Render local markdown files to HTML for display."""
+        import urllib.parse, html
+        if not url.lower().startswith("file://"):
+            return url
+        path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+        if not os.path.isfile(path):
+            return url
+        lower = path.lower()
+        if not (lower.endswith(".md") or lower.endswith(".markdown")):
+            return url
+        try:
+            import markdown
+            src = open(path, "r", encoding="utf-8", errors="replace").read()
+            body = markdown.markdown(
+                src,
+                extensions=["extra", "tables", "fenced_code", "toc", "sane_lists"],
+            )
+        except Exception:
+            try:
+                src = open(path, "r", encoding="utf-8", errors="replace").read()
+            except Exception:
+                return url
+            body = "<pre>" + html.escape(src) + "</pre>"
+        base_dir = os.path.dirname(os.path.abspath(path))
+        doc = f"""<!doctype html>
+<html><head><meta charset="utf-8">
+<base href="{html.escape('file://' + base_dir + '/')}">
+<title>{html.escape(os.path.basename(path))}</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#222;background:#fff}}
+pre{{background:#f6f8fa;padding:1rem;overflow:auto;border-radius:6px}}
+code{{background:#f6f8fa;padding:0.15rem 0.3rem;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
+pre code{{background:transparent;padding:0}}
+table{{border-collapse:collapse}} th,td{{border:1px solid #ddd;padding:0.4rem 0.6rem}}
+blockquote{{margin:0;padding-left:1rem;border-left:4px solid #ddd;color:#555}}
+img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
+</style></head><body>{body}</body></html>"""
+        out = os.path.join(self._tmpdir, "rendered-markdown.html")
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(doc)
+        return "file://" + out
+    async def setup_browser(self) -> None:
+        import tempfile, urllib.request, urllib.parse
+        self._tmpdir = tempfile.mkdtemp(prefix="tchrome-")
+        chrome = self.args.chrome
+        if not chrome:
+            for candidate in [
+                "google-chrome-stable", "google-chrome", "chromium-browser",
+                "chromium", "chrome", "google-chrome-unstable", "google-chrome-beta",
+            ]:
+                found = shutil.which(candidate)
+                if found:
+                    chrome = found
+                    break
+        if not chrome:
+            raise RuntimeError("No Chromium/Chrome binary found. Use --chrome")
+        self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._tmpdir, no_sandbox=self.args.no_sandbox)
+
+        # Discover page target via HTTP /json/list endpoint
+        u = urllib.parse.urlparse(browser_ws_url)
+        json_url = f"http://{u.hostname}:{u.port}/json/list"
+        page_ws_url = None
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(json_url, timeout=2) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                for t in targets:
+                    if t.get("type") == "page":
+                        page_ws_url = t.get("webSocketDebuggerUrl")
+                        break
+                if page_ws_url:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.1)
+
+        if not page_ws_url:
+            # Fallback: create a target via browser endpoint
+            browser_cdp = CDP(browser_ws_url)
+            await browser_cdp.connect()
+            try:
+                created = await browser_cdp.send("Target.createTarget", {"url": "about:blank"})
+                target_id = created["targetId"]
+                with urllib.request.urlopen(json_url, timeout=2) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                for t in targets:
+                    if t.get("id") == target_id:
+                        page_ws_url = t.get("webSocketDebuggerUrl")
+            finally:
+                await browser_cdp.close()
+
+        if not page_ws_url:
+            raise RuntimeError("Could not find page webSocketDebuggerUrl")
+
+        self.cdp = CDP(page_ws_url)
+        await self.cdp.connect()
+        self.session_id = None
+
+        async def send(method, params=None):
+            return await self.cdp.send(method, params)
+        self.send = send
+
+        self.cdp.on_event(self._on_cdp_event)
+        await self.send("Page.enable")
+        await self.send("Runtime.enable")
+        await self.send("Page.bringToFront")
+        self.compute_layout()
+        await self.send("Emulation.setDeviceMetricsOverride", {
+            "width": self.viewport_w,
+            "height": self.viewport_h,
+            "deviceScaleFactor": 1,
+            "mobile": False,
+            "screenWidth": self.viewport_w,
+            "screenHeight": self.viewport_h,
+        })
+        nav_url = self._prepare_nav_url(self.args.url)
+        self._nav_url = nav_url
+        await self.send("Page.navigate", {"url": nav_url})
+        self._screencast = False
+        try:
+            await self.send("Page.startScreencast", {
+                "format": "jpeg",
+                "quality": self.args.quality,
+                "maxWidth": self.viewport_w,
+                "maxHeight": self.viewport_h,
+                "everyNthFrame": 1,
+            })
+            self._screencast = True
+        except Exception as e:
+            sys.stderr.write(f"Screencast unavailable ({e}), falling back to screenshot polling\n")
+            sys.stderr.flush()
+            asyncio.create_task(self._screenshot_loop())
+
+    async def _on_cdp_event(self, msg: dict) -> None:
+        # With flatten, events come with sessionId and method
+        method = msg.get("method")
+        params = msg.get("params", {})
+        if method == "Page.screencastFrame":
+            session_id = msg.get("sessionId")
+            data = params.get("data")
+            sid = params.get("sessionId")
+            # Ack ASAP
+            try:
+                await self.send("Page.screencastFrameAck", {"sessionId": sid})
+            except Exception:
+                pass
+            if data:
+                asyncio.create_task(self._handle_frame(data))
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame", {})
+            if frame.get("parentId") is None:
+                url = frame.get("url", self.url)
+                # Keep original URL visible when we render markdown to a temp HTML file
+                if getattr(self, "_nav_url", None) and url == self._nav_url and self._nav_url != self.args.url:
+                    self.url = self.args.url
+                else:
+                    self.url = url
+        elif method == "Runtime.executionContextCreated":
+            pass
+        elif method == "Page.loadEventFired":
+            pass
+
+    async def _handle_frame(self, b64: str) -> None:
+        if self.frame_lock.locked():
+            return  # drop frame if busy
+        async with self.frame_lock:
+            try:
+                raw = base64.b64decode(b64)
+                img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
+                if img.size != (self.img_w, self.img_h):
+                    img = img.resize((self.img_w, self.img_h), Image.LANCZOS)
+                buf = __import__("io").BytesIO()
+                img.save(buf, format="PNG")
+                sixel = encode_sixel_png(buf.getvalue())
+                self.last_frame_bytes = sixel
+                self._draw_frame(sixel)
+            except Exception as e:
+                self._log_status(f"frame err: {e}")
+
+    async def _screenshot_loop(self) -> None:
+        """Fallback when Page.startScreencast is unavailable."""
+        while self.running and self.cdp:
+            try:
+                r = await self.send("Page.captureScreenshot", {
+                    "format": "jpeg",
+                    "quality": self.args.quality,
+                })
+                data = r.get("data")
+                if data:
+                    await self._handle_frame(data)
+            except Exception as e:
+                sys.stderr.write(f"screenshot err: {e}\n")
+                sys.stderr.flush()
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
+
+    def _draw_frame(self, sixel: bytes) -> None:
+        ts = self.term.size
+        # Move to image origin (1-based rows/cols)
+        row1 = (self.img_origin_y // ts.cell_h) + 1
+        col1 = (self.img_origin_x // ts.cell_w) + 1
+        # Clear image area? Sixel overwrites pixels; safer to clear on resize.
+        out = bytearray()
+        out += esc(f"[{row1};{col1}H")
+        out += sixel
+        # Draw status bar
+        if self.status_rows > 0:
+            self._draw_status(out)
+        self.term.write(bytes(out))
+
+    def _draw_status(self, out: bytearray) -> None:
+        ts = self.term.size
+        status_row = ts.rows
+        # Move to status row, clear line, write info
+        url = self.url
+        maxw = max(10, ts.cols - 20)
+        if len(url) > maxw:
+            url = url[: maxw - 3] + "..."
+        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit "
+        msg = msg[: ts.cols].ljust(ts.cols)
+        out += esc(f"[{status_row};1H")
+        out += esc("[7m")  # reverse
+        out += msg.encode("utf-8", errors="replace")
+        out += esc("[0m")
+
+    def _log_status(self, text: str) -> None:
+        # Write to stderr to avoid corrupting sixel stream
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+
+    # --- input handling ------------------------------------------------------
+
+    def _map_mouse(self, col: int, row: int) -> Optional[tuple[float, float]]:
+        ts = self.term.size
+        # col,row are 1-based terminal cells
+        px = (col - 1) * ts.cell_w + ts.cell_w // 2
+        py = (row - 1) * ts.cell_h + ts.cell_h // 2
+        img_x = px - self.img_origin_x
+        img_y = py - self.img_origin_y
+        if img_x < 0 or img_y < 0 or img_x >= self.img_w or img_y >= self.img_h:
+            return None
+        css_x = img_x * self.viewport_w / self.img_w
+        css_y = img_y * self.viewport_h / self.img_h
+        if self.debug_mouse:
+            sys.stderr.write(f"mouse cell={col},{row} px={px},{py} img={img_x},{img_y} css={css_x:.1f},{css_y:.1f}\n")
+            sys.stderr.flush()
+        return float(css_x), float(css_y)
+
+    async def _handle_mouse(self, m: dict) -> None:
+        if not self.cdp:
+            return
+        pos = self._map_mouse(m["col"], m["row"])
+        if pos is None:
+            return
+        x, y = pos
+        btn_name = {0: "left", 1: "middle", 2: "right"}.get(m["btn"], "none")
+        if m["wheel"]:
+            delta = -120 if m["btn"] == 0 else 120
+            await self.send("Input.dispatchMouseEvent", {
+                "type": "mouseWheel", "x": x, "y": y,
+                "deltaX": 0, "deltaY": delta, "button": "none",
+            })
+            return
+
+        if m["motion"]:
+            if self.mouse_btn_down:
+                await self.send("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": x, "y": y,
+                    "button": btn_name, "buttons": 1,
+                })
+            else:
+                await self.send("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": x, "y": y,
+                    "button": "none", "buttons": 0,
+                })
+            return
+
+        if m["pressed"]:
+            self.mouse_btn_down = True
+            await self.send("Input.dispatchMouseEvent", {
+                "type": "mousePressed", "x": x, "y": y,
+                "button": btn_name, "buttons": 1, "clickCount": 1,
+            })
+        else:
+            self.mouse_btn_down = False
+            await self.send("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": x, "y": y,
+                "button": btn_name, "buttons": 0, "clickCount": 1,
+            })
+
+    async def _handle_key(self, key: str) -> None:
+        if key == "\x11":  # Ctrl-Q
+            self.running = False
+            return
+        if not self.cdp:
+            return
+        # Ctrl keys
+        if len(key) == 1 and 1 <= ord(key) <= 26:
+            ch = chr(ord("a") + ord(key) - 1)
+            await self.send("Input.dispatchKeyEvent", {
+                "type": "keyDown", "key": ch, "code": f"Key{ch.upper()}",
+                "modifiers": 2,  # ctrl
+                "windowsVirtualKeyCode": ord(ch.upper()),
+                "nativeVirtualKeyCode": ord(ch.upper()),
+            })
+            await self.send("Input.dispatchKeyEvent", {
+                "type": "keyUp", "key": ch, "code": f"Key{ch.upper()}",
+                "modifiers": 2,
+                "windowsVirtualKeyCode": ord(ch.upper()),
+                "nativeVirtualKeyCode": ord(ch.upper()),
+            })
+            return
+
+        if key in SPECIAL_KEYS:
+            k, text, code = SPECIAL_KEYS[key]
+            vk = {"Enter": 13, "Backspace": 8, "Tab": 9, "ArrowUp": 38, "ArrowDown": 40,
+                  "ArrowLeft": 37, "ArrowRight": 39, "Home": 36, "End": 35,
+                  "PageUp": 33, "PageDown": 34, "Delete": 46, "Insert": 45}.get(k, 0)
+            params = {"type": "keyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
+            if text:
+                params["text"] = text
+            await self.send("Input.dispatchKeyEvent", params)
+            await self.send("Input.dispatchKeyEvent", {
+                "type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk,
+            })
+            return
+
+        # Printable / UTF-8 text
+        if key == "\x1b":
+            await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            return
+
+        for ch in key:
+            await self.send("Input.dispatchKeyEvent", {
+                "type": "keyDown", "key": ch, "text": ch,
+            })
+            await self.send("Input.dispatchKeyEvent", {
+                "type": "keyUp", "key": ch,
+            })
+
+    async def _input_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def on_readable():
+            try:
+                data = os.read(self.term.fd, 4096)
+            except Exception:
+                data = b""
+            if data:
+                q.put_nowait(data)
+
+        loop.add_reader(self.term.fd, on_readable)
+        buf = b""
+        try:
+            while self.running:
+                try:
+                    chunk = await asyncio.wait_for(q.get(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    continue
+                buf += chunk
+                while buf:
+                    # SGR mouse: ESC [ < ... M/m
+                    if buf.startswith(b"\x1b[<"):
+                        # find final M or m
+                        j = 3
+                        while j < len(buf) and buf[j:j+1] not in b"Mm":
+                            if not (buf[j:j+1].isdigit() or buf[j:j+1] == b";"):
+                                break
+                            j += 1
+                        if j < len(buf) and buf[j:j+1] in b"Mm":
+                            seq = buf[: j + 1].decode("ascii", "replace")
+                            buf = buf[j + 1:]
+                            m = decode_sgr_mouse(seq)
+                            if m:
+                                await self._handle_mouse(m)
+                            continue
+                        elif j >= len(buf):
+                            break  # incomplete
+                        else:
+                            buf = buf[1:]
+                            continue
+                    # CSI sequences
+                    if buf.startswith(b"\x1b["):
+                        # consume until alpha or ~
+                        j = 2
+                        while j < len(buf) and not (65 <= buf[j] <= 126):
+                            j += 1
+                        if j >= len(buf):
+                            break
+                        seq = buf[: j + 1].decode("ascii", "replace")
+                        buf = buf[j + 1:]
+                        if seq in SPECIAL_KEYS:
+                            await self._handle_key(seq)
+                        continue
+                    # SS3
+                    if buf.startswith(b"\x1bO") and len(buf) >= 3:
+                        seq = buf[:3].decode("ascii", "replace")
+                        buf = buf[3:]
+                        await self._handle_key(seq)
+                        continue
+                    if buf.startswith(b"\x1b"):
+                        # bare escape or unknown - wait briefly for more
+                        if len(buf) == 1:
+                            # maybe just ESC key; wait a bit
+                            try:
+                                more = await asyncio.wait_for(q.get(), timeout=0.05)
+                                buf += more
+                                continue
+                            except asyncio.TimeoutError:
+                                buf = buf[1:]
+                                await self._handle_key("\x1b")
+                                continue
+                        else:
+                            # unknown escape, drop ESC
+                            buf = buf[1:]
+                            await self._handle_key("\x1b")
+                            continue
+                    # UTF-8 decode one char
+                    b0 = buf[0:1]
+                    try:
+                        ch = b0.decode("utf-8")
+                        buf = buf[1:]
+                    except Exception:
+                        # try multi-byte
+                        try:
+                            ch = buf[:2].decode("utf-8")
+                            buf = buf[2:]
+                        except Exception:
+                            try:
+                                ch = buf[:3].decode("utf-8")
+                                buf = buf[3:]
+                            except Exception:
+                                try:
+                                    ch = buf[:4].decode("utf-8")
+                                    buf = buf[4:]
+                                except Exception:
+                                    buf = buf[1:]
+                                    continue
+                    await self._handle_key(ch)
+        finally:
+            loop.remove_reader(self.term.fd)
+
+    async def _resize_loop(self) -> None:
+        sig_q: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        try:
+            loop.add_signal_handler(signal.SIGWINCH, lambda: sig_q.put_nowait(True))
+        except Exception:
+            pass
+        last = (self.term.size.cols, self.term.size.rows, self.term.size.pixel_w, self.term.size.pixel_h)
+        while self.running:
+            try:
+                await asyncio.wait_for(sig_q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+            self.term.refresh_size()
+            cur = (self.term.size.cols, self.term.size.rows, self.term.size.pixel_w, self.term.size.pixel_h)
+            if cur == last:
+                continue
+            last = cur
+            self.compute_layout()
+            self.term.clear()
+            if self.cdp:
+                try:
+                    await self.send("Emulation.setDeviceMetricsOverride", {
+                        "width": self.viewport_w,
+                        "height": self.viewport_h,
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                        "screenWidth": self.viewport_w,
+                        "screenHeight": self.viewport_h,
+                    })
+                except Exception:
+                    pass
+            if self.last_frame_bytes:
+                self._draw_frame(self.last_frame_bytes)
+
+    async def run(self) -> None:
+        self.term.enter()
+        try:
+            await self.setup_browser()
+            await asyncio.gather(self._input_loop(), self._resize_loop())
+        finally:
+            try:
+                if self.cdp:
+                    await self.cdp.close()
+            except Exception:
+                pass
+            try:
+                if self.chrome_proc:
+                    self.chrome_proc.terminate()
+                    try:
+                        self.chrome_proc.wait(timeout=3)
+                    except Exception:
+                        self.chrome_proc.kill()
+            except Exception:
+                pass
+            self.term.leave()
+            # cleanup tmpdir
+            try:
+                shutil.rmtree(self._tmpdir, ignore_errors=True)
+            except Exception:
+                pass
+
+
+def parse_cell_size(s: str) -> tuple[int, int]:
+    if "," in s:
+        a, b = s.split(",", 1)
+    elif "x" in s:
+        a, b = s.split("x", 1)
+    else:
+        raise argparse.ArgumentTypeError("cell size must be W,H")
+    return int(a), int(b)
+
+
+def normalize_url(arg: str) -> str:
+    # If it already looks like a URL with a scheme, leave it alone.
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", arg):
+        return arg
+    # Convenience: local file/directory paths -> file:// URL
+    path = os.path.expanduser(arg)
+    if os.path.exists(path):
+        return "file://" + os.path.abspath(path)
+    # Convenience: bare domains like "youtube.com" -> https://...
+    # Heuristic: no spaces, looks like host[:port][/path], host has dot or is localhost.
+    host_part = arg.split("/")[0].split(":")[0]
+    if (
+        " " not in arg
+        and (("." in host_part and re.match(r"^[A-Za-z0-9.-]+$", host_part)) or host_part == "localhost")
+        and not arg.startswith(".")
+    ):
+        # Avoid treating likely local filenames (e.g. foo.md) as domains when file doesn't exist
+        ext = os.path.splitext(host_part)[1].lower()
+        common_file_exts = {".md",".markdown",".txt",".py",".js",".ts",".json",".html",".htm",".css",".csv",".xml",".yml",".yaml",".toml",".ini",".log",".sh",".c",".h",".go",".rs",".java",".png",".jpg",".jpeg",".gif",".svg",".pdf"}
+        if ext not in common_file_exts or "/" in arg or ":" in arg:
+            return "https://" + arg
+    return arg
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Text-based Chromium browser using sixel graphics")
+    ap.add_argument("url", nargs="?", default="https://wikipedia.org", help="URL or local file path to open (default: https://wikipedia.org)")
+    ap.add_argument("--chrome", help="Path to Chromium/Chrome binary")
+    ap.add_argument("--quality", type=int, default=70, help="JPEG screencast quality (1-100)")
+    ap.add_argument("--cell-size", type=parse_cell_size, default=None, help="Override terminal cell size in pixels, e.g. 10,20")
+    ap.add_argument("--no-status", action="store_true", help="Hide status bar")
+    ap.add_argument("--debug-mouse", action="store_true", help="Log mouse mapping to stderr")
+    ap.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (needed in some containers)")
+    args = ap.parse_args()
+    args.url = normalize_url(args.url)
+
+    app = BrowserApp(args)
+    try:
+        asyncio.run(app.run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
