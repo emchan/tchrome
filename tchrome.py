@@ -354,6 +354,11 @@ class BrowserApp:
         self.title = ""
         self.mouse_btn_down = False
         self.debug_mouse = args.debug_mouse
+        self.status_msg = ""
+        self.video_urls = []
+        self._last_video_detect = 0.0
+        self.download_progress = ""
+        self._download_task = None
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -593,15 +598,20 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     def _draw_status(self, out: bytearray) -> None:
         ts = self.term.size
         status_row = ts.rows
-        # Move to status row, clear line, write info
         url = self.url
-        maxw = max(10, ts.cols - 20)
-        if len(url) > maxw:
-            url = url[: maxw - 3] + "..."
-        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit "
+        extra = f" | {self.status_msg}" if getattr(self, "status_msg", "") else ""
+        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit{extra} "
+        if len(msg) > ts.cols:
+            avail = ts.cols - len(msg) + len(url) - 3
+            if avail > 10:
+                url2 = url[:avail] + "..."
+                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
+        # record clickable yt-dlp region (1-based cols)
+        idx = msg.find("yt-dlp:")
+        self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
         out += esc(f"[{status_row};1H")
-        out += esc("[7m")  # reverse
+        out += esc("[7m")
         out += msg.encode("utf-8", errors="replace")
         out += esc("[0m")
 
@@ -609,6 +619,73 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # Write to stderr to avoid corrupting sixel stream
         sys.stderr.write(text + "\n")
         sys.stderr.flush()
+
+    async def detect_videos(self) -> list[str]:
+        """Detect video URLs on the current page that yt-dlp may be able to download."""
+        if not self.cdp:
+            return []
+        js = r"""
+(() => {
+  const out = new Set();
+  const add = (v) => { if (v && typeof v === 'string') { v = v.trim(); if (v) out.add(v); } };
+  add(location.href);
+  document.querySelectorAll('video').forEach(v => {
+    add(v.currentSrc); add(v.src);
+    v.querySelectorAll('source').forEach(s => add(s.src));
+  });
+  document.querySelectorAll('audio').forEach(a => {
+    add(a.currentSrc); add(a.src);
+    a.querySelectorAll('source').forEach(s => add(s.src));
+  });
+  document.querySelectorAll('iframe').forEach(f => add(f.src));
+  document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]').forEach(m => add(m.content));
+  document.querySelectorAll('a[href]').forEach(a => add(a.href));
+  return Array.from(out);
+})()
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            candidates = r.get("result", {}).get("value", []) or []
+        except Exception:
+            candidates = [self.url]
+
+        # Filter to likely yt-dlp-downloadable URLs
+        patterns = [
+            r"youtube\.com/watch", r"youtu\.be/", r"youtube\.com/shorts/",
+            r"youtube\.com/embed/", r"vimeo\.com/", r"dailymotion\.com/",
+            r"twitch\.tv/videos/", r"twitch\.tv/.+/clip/", r"twitter\.com/.+/status/",
+            r"x\.com/.+/status/", r"soundcloud\.com/", r"tiktok\.com/",
+        ]
+        media_ext = (".mp4",".m3u8",".webm",".mp3",".m4a",".ogg",".wav",".flv",".mkv",".mov")
+        seen = set()
+        found = []
+        for u in candidates:
+            if not isinstance(u, str):
+                continue
+            u = u.strip()
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            lu = u.lower()
+            if any(re.search(p, lu) for p in patterns) or any(ext in lu for ext in media_ext):
+                found.append(u)
+        # Always include current page URL as first candidate if it looks like a video page
+        cur = self.url.strip()
+        if cur and cur not in found and any(re.search(p, cur.lower()) for p in patterns):
+            found.insert(0, cur)
+        self.video_urls = found
+        downloading = getattr(self, "_download_task", None) and not self._download_task.done()
+        if not downloading:
+            if found:
+                self.status_msg = f"yt-dlp: {len(found)} video(s)"
+            else:
+                self.status_msg = ""
+        try:
+            with open("/tmp/tchrome-videos.txt", "w", encoding="utf-8") as f:
+                f.write("\n".join(found))
+        except Exception:
+            pass
+        return found
 
     # --- input handling ------------------------------------------------------
 
@@ -633,6 +710,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         pos = self._map_mouse(m["col"], m["row"])
         if pos is None:
+            # Status bar click: if on yt-dlp indicator, start download
+            ts = self.term.size
+            if (
+                self.status_rows > 0
+                and m.get("row") == ts.rows
+                and m.get("pressed")
+                and not m.get("motion")
+                and not m.get("wheel")
+            ):
+                yr = getattr(self, "_status_yt_range", None)
+                col = m.get("col", 0)
+                if yr and yr[0] <= col <= yr[1] and self.video_urls:
+                    await self.download_video()
             return
         x, y = pos
         btn_name = {0: "left", 1: "middle", 2: "right"}.get(m["btn"], "none")
@@ -679,6 +769,20 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # Ctrl keys
         if len(key) == 1 and 1 <= ord(key) <= 26:
             ch = chr(ord("a") + ord(key) - 1)
+            if ch == "y":  # Ctrl-Y: detect yt-dlp-downloadable videos
+                found = await self.detect_videos()
+                self.status_msg = f"Videos: {len(found)} (saved /tmp/tchrome-videos.txt)"
+                try:
+                    with open("/tmp/tchrome-videos.txt", "w", encoding="utf-8") as f:
+                        f.write("\n".join(found))
+                except Exception:
+                    pass
+                self._draw_status(bytearray())  # will be written below; handled by redraw
+                # force redraw of status by writing directly
+                out = bytearray()
+                self._draw_status(out)
+                self.term.write(bytes(out))
+                return
             await self.send("Input.dispatchKeyEvent", {
                 "type": "keyDown", "key": ch, "code": f"Key{ch.upper()}",
                 "modifiers": 2,  # ctrl
@@ -859,11 +963,130 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if self.last_frame_bytes:
                 self._draw_frame(self.last_frame_bytes)
 
+    async def _video_detect_loop(self) -> None:
+        await asyncio.sleep(2)
+        while self.running:
+            try:
+                await self.detect_videos()
+                if self.status_rows > 0:
+                    out = bytearray()
+                    self._draw_status(out)
+                    self.term.write(bytes(out))
+            except Exception:
+                pass
+            await asyncio.sleep(5)
+
+    async def download_video(self, url: Optional[str] = None) -> None:
+        """Download the video closest to 720p with yt-dlp into ./downloads."""
+        if self._download_task and not self._download_task.done():
+            self.status_msg = "yt-dlp: download already running"
+            self._refresh_status()
+            return
+        ytdlp = shutil.which("yt-dlp") or shutil.which("youtube-dl")
+        if not ytdlp:
+            self.status_msg = "yt-dlp: not installed"
+            self._refresh_status()
+            return
+        os.makedirs("downloads", exist_ok=True)
+
+        async def _pick_closest_720(candidates: list[str]) -> str:
+            # Probe candidate resolutions in parallel and pick closest to 720p.
+            probe = candidates[:10]
+            total = len(probe)
+            done = 0
+            sem = asyncio.Semaphore(10)
+
+            async def _probe_one(cand: str):
+                nonlocal done
+                async with sem:
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            ytdlp, "--no-playlist", "--no-warnings",
+                            "-S", "res:720",
+                            "-f", "bestvideo*+bestaudio/best",
+                            "--print", "%(height)s",
+                            cand,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+                        s = out.decode("utf-8", "replace").strip().splitlines()
+                        h_str = s[-1].strip() if s else "NA"
+                        height = int(float(h_str)) if h_str not in ("NA", "None", "") else -1
+                    except Exception:
+                        height = -1
+                    done += 1
+                    self.status_msg = f"yt-dlp: probing {done}/{total}"
+                    self._refresh_status()
+                    return cand, height
+
+            results = await asyncio.gather(*(_probe_one(c) for c in probe))
+            best_url = probe[0]
+            best_dist = 10**9
+            for cand, height in results:
+                if height > 0:
+                    dist = abs(height - 720)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_url = cand
+            return best_url
+
+        async def _run():
+            try:
+                candidates = [url] if url else (self.video_urls[:] or [self.url])
+                candidates = [c for c in candidates if c]
+                if not candidates:
+                    self.status_msg = "yt-dlp: no video URL found"
+                    self._refresh_status()
+                    return
+                self.status_msg = "yt-dlp: selecting 720p..."
+                self._refresh_status()
+                target = await _pick_closest_720(candidates) if len(candidates) > 1 else candidates[0]
+                self.status_msg = "yt-dlp: starting..."
+                self._refresh_status()
+                proc = await asyncio.create_subprocess_exec(
+                    ytdlp, "-S", "res:720",
+                    "-f", "bestvideo*+bestaudio/best",
+                    "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                    "--newline", "--no-playlist", target,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                assert proc.stdout
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    s = line.decode("utf-8", "replace").strip()
+                    m = re.search(r"(\d+(?:\.\d+)?)%", s)
+                    if m and "download" in s.lower():
+                        self.status_msg = f"yt-dlp: {m.group(1)}%"
+                        self._refresh_status()
+                rc = await proc.wait()
+                if rc == 0:
+                    self.status_msg = "yt-dlp: done"
+                else:
+                    self.status_msg = f"yt-dlp: failed ({rc})"
+            except Exception as e:
+                self.status_msg = f"yt-dlp: error {e}"
+            self._refresh_status()
+
+        self._download_task = asyncio.create_task(_run())
+
+    def _refresh_status(self) -> None:
+        if self.status_rows > 0:
+            out = bytearray()
+            self._draw_status(out)
+            try:
+                self.term.write(bytes(out))
+            except Exception:
+                pass
+
     async def run(self) -> None:
         self.term.enter()
         try:
             await self.setup_browser()
-            await asyncio.gather(self._input_loop(), self._resize_loop())
+            await asyncio.gather(self._input_loop(), self._resize_loop(), self._video_detect_loop())
         finally:
             try:
                 if self.cdp:
