@@ -440,7 +440,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     chrome = found
                     break
         if not chrome:
-            raise RuntimeError("No Chromium/Chrome binary found. Use --chrome")
+            raise RuntimeError(
+                "No Chromium/Chrome binary found. Install one and/or pass --chrome /path/to/browser.\n"
+                "Examples:\n"
+                "  Debian/Ubuntu: sudo apt-get install -y chromium google-chrome-stable\n"
+                "  Fedora:        sudo dnf install -y chromium\n"
+                "  Arch:          sudo pacman -S chromium\n"
+                "  macOS:         brew install --cask google-chrome\n"
+                "Or download Google Chrome: https://www.google.com/chrome/"
+            )
         self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._tmpdir, no_sandbox=self.args.no_sandbox)
 
         # Discover page target via HTTP /json/list endpoint
