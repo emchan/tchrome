@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -359,6 +360,7 @@ class BrowserApp:
         self.running = True
         self.frame_lock = asyncio.Lock()
         self.last_frame_bytes: Optional[bytes] = None
+        self._last_frame_hash: Optional[bytes] = None
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -582,6 +584,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
                 if img.size != (self.img_w, self.img_h):
                     img = img.resize((self.img_w, self.img_h), Image.LANCZOS)
+                if self.args.skip_unchanged:
+                    frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
+                    if frame_hash == self._last_frame_hash:
+                        return
+                    self._last_frame_hash = frame_hash
                 buf = __import__("io").BytesIO()
                 img.save(buf, format="PNG")
                 sixel = encode_sixel_png(buf.getvalue())
@@ -1345,7 +1352,9 @@ def main() -> None:
     ap.add_argument("--no-status", action="store_true", help="Hide status bar")
     ap.add_argument("--debug-mouse", action="store_true", help="Log mouse mapping to stderr")
     ap.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (needed in some containers)")
+    ap.add_argument("--no-skip-unchanged", action="store_true", help="Do not skip unchanged frames (by default unchanged frames are skipped)")
     args = ap.parse_args()
+    args.skip_unchanged = not args.no_skip_unchanged
     args.url = normalize_url(args.url)
 
     app = BrowserApp(args)
