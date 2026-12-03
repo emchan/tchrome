@@ -461,6 +461,17 @@ subprocess.run(['img2sixel','-'], input=b.getvalue())"
 - Ensure `Emulation.setDeviceMetricsOverride` uses the computed image area.
 - Avoid scaling the SIXEL image to a size different from the browser viewport unless you also apply the same scale in mouse mapping.
 
+## Startup viewport sizing resolution
+
+On some terminals, `TIOCGWINSZ` reports a constant/stale pixel size (e.g. `640x480`) even when the terminal is resized. That caused tchrome to compute an incorrect initial viewport, so the GUI did not fill the terminal on startup.
+
+Resolution:
+
+- **Prefer CSI 14t pixel size**: tchrome requests terminal window pixel size with `ESC[14t` and parses `ESC[4;<h>;<w>t` responses, preferring that reported size over ioctl `xpixel/ypixel`.
+- **Stale ioctl detection**: if ioctl pixel dimensions remain unchanged while cols/rows change, those axes are treated as stale and not trusted.
+- **Startup/layout reapply**: the input loop starts early so CSI 14t responses are processed during setup; tchrome applies a startup resize pass, runs an immediate resize-loop check, and retries layout apply periodically to catch late size reports.
+- **Screencast/viewport sync**: on layout changes, tchrome updates CDP device metrics and restarts screencast with the new `maxWidth/maxHeight` so frames match the viewport.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
