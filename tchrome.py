@@ -1067,44 +1067,71 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self.status_msg = f"yt-dlp: starting... (attempt {attempt})"
                 self._refresh_status()
                 try:
-                    proc = await asyncio.create_subprocess_exec(
-                        ytdlp, "-S", "res:720",
-                        "-f", "bestvideo*+bestaudio/best",
-                        "-o", "downloads/%(title)s [%(id)s].%(ext)s",
-                        "--newline", "--no-playlist", "--continue",
-                        target,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                    )
-                    assert proc.stdout
-                    while True:
-                        if self.url != page_url:
-                            proc.terminate()
-                            try:
-                                await proc.wait()
-                            except Exception:
-                                pass
-                            self.status_msg = "yt-dlp: cancelled (page navigated)"
+                    cmds = [
+                        [ytdlp, "-S", "res:720", "-f", "bestvideo*+bestaudio/best",
+                         "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                         "--newline", "--no-playlist", "--continue", target],
+                        [ytdlp, "-f", "bestvideo*+bestaudio/best/bv*+ba/b",
+                         "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                         "--newline", "--no-playlist", "--continue", target],
+                    ]
+                    err = "failed"
+                    for cmd in cmds:
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT,
+                        )
+                        assert proc.stdout
+                        output_lines = []
+                        cancelled = False
+                        while True:
+                            if self.url != page_url:
+                                proc.terminate()
+                                try:
+                                    await proc.wait()
+                                except Exception:
+                                    pass
+                                self.status_msg = "yt-dlp: cancelled (page navigated)"
+                                self._refresh_status()
+                                return
+                            line = await proc.stdout.readline()
+                            if not line:
+                                break
+                            s = line.decode("utf-8", "replace").rstrip()
+                            output_lines.append(s)
+                            m = re.search(r"(\d+(?:\.\d+)?)%", s)
+                            if m and "download" in s.lower():
+                                self.status_msg = f"yt-dlp: {m.group(1)}%"
+                                self._refresh_status()
+                        rc = await proc.wait()
+                        if rc == 0:
+                            self.status_msg = "yt-dlp: done"
                             self._refresh_status()
                             return
-                        line = await proc.stdout.readline()
-                        if not line:
-                            break
-                        s = line.decode("utf-8", "replace").strip()
-                        m = re.search(r"(\d+(?:\.\d+)?)%", s)
-                        if m and "download" in s.lower():
-                            self.status_msg = f"yt-dlp: {m.group(1)}%"
+                        err = f"failed ({rc})"
+                        try:
+                            with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                                lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} attempt {attempt} rc={rc} ===\n")
+                                lf.write(f"URL: {target}\n")
+                                lf.write("Command: " + " ".join(cmd) + "\n")
+                                lf.write("\n".join(output_lines[-200:]) + "\n")
+                        except Exception:
+                            pass
+                        # if 720p-preferred failed, try fallback format in same attempt
+                        if cmd is cmds[0]:
+                            self.status_msg = "yt-dlp: 720p unavailable, trying any size..."
                             self._refresh_status()
-                    rc = await proc.wait()
-                    if rc == 0:
-                        self.status_msg = "yt-dlp: done"
-                        self._refresh_status()
-                        return
-                    err = f"failed ({rc})"
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     err = f"error {e}"
+                    try:
+                        with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                            lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} attempt {attempt} exception ===\n")
+                            lf.write(f"URL: {target}\nError: {e}\n")
+                    except Exception:
+                        pass
 
                 # Track partial/failed download and retry every 10s, up to 3 attempts
                 if attempt >= 3:
