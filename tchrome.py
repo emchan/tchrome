@@ -377,6 +377,7 @@ class BrowserApp:
         self.download_progress = ""
         self._download_task = None
         self._xfer_samples: deque[tuple[float, int]] = deque()
+        self._frame_times: deque[float] = deque()
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -647,6 +648,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return "0 kB/s"
         return f"{total / elapsed / 1024:.0f} kB/s"
 
+    def _record_frame(self) -> None:
+        now = time.monotonic()
+        self._frame_times.append(now)
+        cutoff = now - 5.0
+        while self._frame_times and self._frame_times[0] < cutoff:
+            self._frame_times.popleft()
+
+    def _fps_str(self) -> str:
+        now = time.monotonic()
+        cutoff = now - 5.0
+        while self._frame_times and self._frame_times[0] < cutoff:
+            self._frame_times.popleft()
+        if len(self._frame_times) < 2:
+            return "0 fps"
+        elapsed = now - self._frame_times[0]
+        if elapsed <= 0:
+            return "0 fps"
+        return f"{(len(self._frame_times) - 1) / elapsed:.1f} fps"
+
     def _draw_frame(self, sixel: bytes) -> None:
         ts = self.term.size
         # Move to image origin (1-based rows/cols)
@@ -661,6 +681,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._draw_status(out)
         data = bytes(out)
         self._record_xfer(len(data))
+        self._record_frame()
         self.term.write(data)
 
     def _draw_status(self, out: bytearray) -> None:
@@ -669,12 +690,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         url = self.url
         extra = f" | {self.status_msg}" if getattr(self, "status_msg", "") else ""
         rate = self._xfer_rate_str()
-        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | {rate} | Ctrl-Q quit{extra} "
+        fps = self._fps_str()
+        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
             if avail > 10:
                 url2 = url[:avail] + "..."
-                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | {rate} | Ctrl-Q quit{extra} "
+                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
         # record clickable regions (1-based cols)
         idx = msg.find("yt-dlp:")
