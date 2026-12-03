@@ -431,13 +431,14 @@ table{{border-collapse:collapse}} th,td{{border:1px solid #ddd;padding:0.4rem 0.
 blockquote{{margin:0;padding-left:1rem;border-left:4px solid #ddd;color:#555}}
 img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 </style></head><body>{body}</body></html>"""
-        out = os.path.join(self._tmpdir, "rendered-markdown.html")
+        out = os.path.join(self._profile_dir, "rendered-markdown.html")
         with open(out, "w", encoding="utf-8") as f:
             f.write(doc)
         return "file://" + out
     async def setup_browser(self) -> None:
         import tempfile, urllib.request, urllib.parse
-        self._tmpdir = tempfile.mkdtemp(prefix="tchrome-")
+        self._profile_dir = os.path.abspath("chrome-profile")
+        os.makedirs(self._profile_dir, exist_ok=True)
         chrome = self.args.chrome
         if not chrome:
             for candidate in [
@@ -459,7 +460,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "Or download Google Chrome: https://www.google.com/chrome/"
             )
         tlog(f"launching browser: {chrome} url={self.args.url}")
-        self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._tmpdir, no_sandbox=self.args.no_sandbox)
+        self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._profile_dir, no_sandbox=self.args.no_sandbox)
         tlog(f"browser devtools: {browser_ws_url}")
 
         # Discover page target via HTTP /json/list endpoint
@@ -1269,10 +1270,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 pass
             self.term.leave()
             # cleanup tmpdir
-            try:
-                shutil.rmtree(self._tmpdir, ignore_errors=True)
-            except Exception:
-                pass
+            # Profile persisted to ./chrome-profile
 
 
 def parse_cell_size(s: str) -> tuple[int, int]:

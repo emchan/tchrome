@@ -190,7 +190,7 @@ Controls:
 --no-first-run
 --no-default-browser-check
 --disable-background-networking
---user-data-dir=<temp dir>
+--user-data-dir=./chrome-profile
 about:blank
 ```
 
@@ -367,7 +367,7 @@ These are the minimal steps to recreate this prototype.
 
    - Spawn Chromium with `--headless=new --remote-debugging-port=0 ...`.
    - Parse DevTools WebSocket URL from stderr.
-   - Keep a temp `--user-data-dir`.
+   - Use a persistent `--user-data-dir` (e.g. `./chrome-profile`) to keep cookies/sessions.
 
 5. **Implement minimal CDP client**
 

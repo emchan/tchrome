@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+chrome-profile/
+downloads/
+yt-dlp.log
+tchrome.log
+mouse.log
