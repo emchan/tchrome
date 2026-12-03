@@ -172,7 +172,7 @@ options:
 
 Controls:
 
-- `Ctrl-Q`: quit tchrome
+- `Ctrl-Q` or click `Ctrl-Q quit` in the status bar: quit tchrome
 - Mouse click/drag/move/scroll: forwarded to the page
 - Printable keys, arrows, Enter, Backspace, Tab, Esc, Ctrl keys: forwarded to Chromium
 - Video detection: tchrome periodically scans the page for media/embeds that yt-dlp may support and shows the count in the status bar; detected URLs are written to `/tmp/tchrome-videos.txt`. Click the `yt-dlp: N video(s)` status-bar indicator to download the detected video closest to 720p resolution with `yt-dlp` into `./downloads/`; download progress is shown in the status bar. Partial/failed downloads are retried automatically every 10 seconds, up to 3 attempts, while tchrome is running; downloads are cancelled if you navigate away from the page.

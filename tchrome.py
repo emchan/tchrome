@@ -607,9 +607,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 url2 = url[:avail] + "..."
                 msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
-        # record clickable yt-dlp region (1-based cols)
+        # record clickable regions (1-based cols)
         idx = msg.find("yt-dlp:")
         self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
+        qidx = msg.find("Ctrl-Q quit")
+        self._status_quit_range = (qidx + 1, qidx + len("Ctrl-Q quit")) if qidx >= 0 else None
         out += esc(f"[{status_row};1H")
         out += esc("[7m")
         out += msg.encode("utf-8", errors="replace")
@@ -719,8 +721,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 and not m.get("motion")
                 and not m.get("wheel")
             ):
-                yr = getattr(self, "_status_yt_range", None)
                 col = m.get("col", 0)
+                qr = getattr(self, "_status_quit_range", None)
+                if qr and qr[0] <= col <= qr[1]:
+                    self.running = False
+                    return
+                yr = getattr(self, "_status_yt_range", None)
                 if yr and yr[0] <= col <= yr[1] and self.video_urls:
                     await self.download_video()
             return
