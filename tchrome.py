@@ -31,11 +31,7 @@ from typing import Optional
 
 
 def tlog(msg: str) -> None:
-    try:
-        with open("tchrome.log", "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-    except Exception:
-        pass
+    pass
 
 from PIL import Image
 import websockets
@@ -478,6 +474,7 @@ class BrowserApp:
         self.img_origin_y = 0
         self.img_w = 800
         self.img_h = 600
+        self._content_rect = (0, 0, 800, 600)  # x_off, y_off, w, h within img area
         self.status_rows = 0 if args.no_status else 1
         self.running = True
         self.frame_lock = asyncio.Lock()
@@ -495,10 +492,8 @@ class BrowserApp:
         self._download_task = None
         self._xfer_samples: deque[tuple[float, int]] = deque()
         self._frame_times: deque[float] = deque()
-        self._last_layout_log = None
 
     def compute_layout(self) -> None:
-        old = (self.img_w, self.img_h, self.status_rows)
         ts = self.term.size
         avail_pixel_h = ts.pixel_h - (self.status_rows * ts.cell_h)
         avail_pixel_w = ts.pixel_w
@@ -511,19 +506,7 @@ class BrowserApp:
         self.img_h = self.viewport_h
         self.img_origin_x = 0
         self.img_origin_y = 0
-        try:
-            raw = getattr(self.term, "_last_raw", None)
-            log_line = (
-                f"layout term={ts.cols}x{ts.rows} cells "
-                f"px={ts.pixel_w}x{ts.pixel_h} cell={ts.cell_w}x{ts.cell_h} "
-                f"viewport={self.viewport_w}x{self.viewport_h} raw={raw}\n"
-            )
-            if log_line != self._last_layout_log:
-                self._last_layout_log = log_line
-                with open("tchrome-layout.log", "a") as f:
-                    f.write(log_line)
-        except Exception:
-            pass
+        self._content_rect = (0, 0, self.img_w, self.img_h)
 
 
     def _prepare_nav_url(self, url: str) -> str:
@@ -745,7 +728,18 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         except Exception:
                             pass
                 if img.size != (self.img_w, self.img_h):
-                    img = img.resize((self.img_w, self.img_h), Image.LANCZOS)
+                    scale = min(self.img_w / img.size[0], self.img_h / img.size[1])
+                    new_w = max(1, int(img.size[0] * scale))
+                    new_h = max(1, int(img.size[1] * scale))
+                    resized = img.resize((new_w, new_h), Image.LANCZOS)
+                    off_x = (self.img_w - new_w) // 2
+                    off_y = (self.img_h - new_h) // 2
+                    canvas = Image.new("RGB", (self.img_w, self.img_h), (0, 0, 0))
+                    canvas.paste(resized, (off_x, off_y))
+                    img = canvas
+                    self._content_rect = (off_x, off_y, new_w, new_h)
+                else:
+                    self._content_rect = (0, 0, self.img_w, self.img_h)
                 if self.args.skip_unchanged:
                     frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
                     if frame_hash == self._last_frame_hash:
@@ -948,10 +942,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         py = (row - 1) * ts.cell_h + ts.cell_h // 2
         img_x = px - self.img_origin_x
         img_y = py - self.img_origin_y
-        if img_x < 0 or img_y < 0 or img_x >= self.img_w or img_y >= self.img_h:
+        off_x, off_y, cw, ch = self._content_rect
+        cx = img_x - off_x
+        cy = img_y - off_y
+        if cx < 0 or cy < 0 or cx >= cw or cy >= ch:
             return None
-        css_x = img_x * self.viewport_w / self.img_w
-        css_y = img_y * self.viewport_h / self.img_h
+        css_x = cx * self.viewport_w / cw
+        css_y = cy * self.viewport_h / ch
         if self.debug_mouse:
             sys.stderr.write(f"mouse cell={col},{row} px={px},{py} img={img_x},{img_y} css={css_x:.1f},{css_y:.1f}\n")
             sys.stderr.flush()
