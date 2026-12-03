@@ -61,7 +61,14 @@ class TermSize:
     cell_h: int
 
 
-def query_terminal_size(fd: int, cell_override: Optional[tuple[int, int]] = None) -> TermSize:
+def query_terminal_size(
+    fd: int,
+    cell_override: Optional[tuple[int, int]] = None,
+    last_raw: Optional[tuple[int, int, int, int]] = None,
+    last_good_cell: Optional[tuple[int, int]] = None,
+    stale_axes: tuple[bool, bool] = (False, False),
+    reported_pixel_size: Optional[tuple[int, int]] = None,
+) -> tuple[TermSize, tuple[int, int, int, int]]:
     # TIOCGWINSZ: rows, cols, xpixel, ypixel
     try:
         rows, cols, xpix, ypix = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8))
@@ -74,21 +81,61 @@ def query_terminal_size(fd: int, cell_override: Optional[tuple[int, int]] = None
     if cols <= 0:
         cols = 80
 
+    raw = (rows, cols, xpix, ypix)
+
+    # Some terminals report stale pixel dimensions on resize; ignore an axis that
+    # didn't change while its cell count did. Once an axis is known stale, keep
+    # treating the same reported value as stale until it changes.
+    stale_x, stale_y = stale_axes
+    if last_raw is not None:
+        lrows, lcols, lxpix, lypix = last_raw
+        if xpix > 0 and lxpix > 0 and xpix == lxpix and cols != lcols:
+            stale_x = True
+        if ypix > 0 and lypix > 0 and ypix == lypix and rows != lrows:
+            stale_y = True
+        if xpix > 0 and lxpix > 0 and xpix != lxpix:
+            stale_x = False
+        if ypix > 0 and lypix > 0 and ypix != lypix:
+            stale_y = False
+    if stale_x:
+        xpix = 0
+    if stale_y:
+        ypix = 0
+
+    # Prefer terminal-reported pixel size (e.g. CSI 14t) when ioctl pixels are
+    # missing or stale.
+    if reported_pixel_size:
+        rw, rh = reported_pixel_size
+        if xpix <= 0 and rw > 0:
+            xpix = rw
+        if ypix <= 0 and rh > 0:
+            ypix = rh
+
     if cell_override:
         cw, ch = cell_override
-    elif xpix > 0 and ypix > 0 and cols > 0 and rows > 0:
-        cw = max(1, xpix // cols)
-        ch = max(1, ypix // rows)
+        pixel_w = xpix if xpix > 0 else cols * cw
+        pixel_h = ypix if ypix > 0 else rows * ch
     else:
-        # Fallback when terminal reports no pixel size; override via --cell-size.
-        cw, ch = 10, 20
+        cw = max(1, xpix // cols) if xpix > 0 and cols > 0 else None
+        ch = max(1, ypix // rows) if ypix > 0 and rows > 0 else None
+        if cw is None and last_good_cell and last_good_cell[0] > 0:
+            cw = last_good_cell[0]
+        if ch is None and last_good_cell and last_good_cell[1] > 0:
+            ch = last_good_cell[1]
+        if cw is None and ch is None:
+            # Fallback when terminal reports no pixel size; override via --cell-size.
+            cw, ch = 10, 20
+        elif cw is None:
+            cw = max(1, ch // 2)
+        elif ch is None:
+            ch = max(1, cw * 2)
+        pixel_w = xpix if xpix > 0 else cols * cw
+        pixel_h = ypix if ypix > 0 else rows * ch
 
-    pixel_w = cols * cw if xpix <= 0 else xpix
-    pixel_h = rows * ch if ypix <= 0 else ypix
     # Ensure consistency
     cw = max(1, pixel_w // cols)
     ch = max(1, pixel_h // rows)
-    return TermSize(rows=rows, cols=cols, pixel_w=pixel_w, pixel_h=pixel_h, cell_w=cw, cell_h=ch)
+    return TermSize(rows=rows, cols=cols, pixel_w=pixel_w, pixel_h=pixel_h, cell_w=cw, cell_h=ch), raw
 
 
 class Terminal:
@@ -97,7 +144,15 @@ class Terminal:
         self.out_fd = out_fd
         self.cell_override = cell_override
         self.orig_termios = None
-        self.size = query_terminal_size(fd, cell_override)
+        self._last_raw: Optional[tuple[int, int, int, int]] = None
+        self._last_good_cell: Optional[tuple[int, int]] = None
+        self._stale_axes: tuple[bool, bool] = (False, False)
+        self._reported_pixel_size: Optional[tuple[int, int]] = None
+        self.size, self._last_raw = query_terminal_size(
+            fd, cell_override, self._last_raw, self._last_good_cell, self._stale_axes, self._reported_pixel_size
+        )
+        self._stale_axes = self._compute_stale_axes(self._last_raw, None, self._stale_axes)
+        self._update_last_good_cell(self._last_raw)
 
     def write(self, data: bytes) -> None:
         os.write(self.out_fd, data)
@@ -122,6 +177,7 @@ class Terminal:
             + esc("[2J")
             + esc("[H")
         )
+        self.request_pixel_size()
         self.flush()
 
     def leave(self) -> None:
@@ -146,8 +202,69 @@ class Terminal:
             pass
 
     def refresh_size(self) -> TermSize:
-        self.size = query_terminal_size(self.fd, self.cell_override)
+        prev_raw = self._last_raw
+        self.size, raw = query_terminal_size(
+            self.fd, self.cell_override, self._last_raw, self._last_good_cell, self._stale_axes, self._reported_pixel_size
+        )
+        new_stale = self._compute_stale_axes(raw, prev_raw, self._stale_axes)
+        if self._last_good_cell and (new_stale[0] and not self._stale_axes[0] or new_stale[1] and not self._stale_axes[1]):
+            gcw, gch = self._last_good_cell
+            if new_stale[0] and not self._stale_axes[0]:
+                gcw = 0
+            if new_stale[1] and not self._stale_axes[1]:
+                gch = 0
+            self._last_good_cell = (gcw, gch) if (gcw > 0 or gch > 0) else None
+        self._stale_axes = new_stale
+        self._last_raw = raw
+        self._update_last_good_cell(raw, prev_raw)
         return self.size
+
+    def _compute_stale_axes(
+        self,
+        raw: tuple[int, int, int, int],
+        prev_raw: Optional[tuple[int, int, int, int]],
+        stale_axes: tuple[bool, bool],
+    ) -> tuple[bool, bool]:
+        rows, cols, xpix, ypix = raw
+        stale_x, stale_y = stale_axes
+        if prev_raw is not None:
+            lrows, lcols, lxpix, lypix = prev_raw
+            if xpix > 0 and lxpix > 0 and xpix == lxpix and cols != lcols:
+                stale_x = True
+            if ypix > 0 and lypix > 0 and ypix == lypix and rows != lrows:
+                stale_y = True
+            if xpix > 0 and lxpix > 0 and xpix != lxpix:
+                stale_x = False
+            if ypix > 0 and lypix > 0 and ypix != lypix:
+                stale_y = False
+        return (stale_x, stale_y)
+
+    def _update_last_good_cell(
+        self,
+        raw: tuple[int, int, int, int],
+        prev_raw: Optional[tuple[int, int, int, int]] = None,
+    ) -> None:
+        rows, cols, xpix, ypix = raw
+        stale_x, stale_y = self._stale_axes
+        good_w = xpix > 0 and cols > 0 and not stale_x and not (prev_raw and xpix == prev_raw[2] and cols != prev_raw[1])
+        good_h = ypix > 0 and rows > 0 and not stale_y and not (prev_raw and ypix == prev_raw[3] and rows != prev_raw[0])
+        if good_w or good_h:
+            gcw = self._last_good_cell[0] if self._last_good_cell and self._last_good_cell[0] > 0 else max(1, self.size.cell_w)
+            gch = self._last_good_cell[1] if self._last_good_cell and self._last_good_cell[1] > 0 else max(1, self.size.cell_h)
+            cw = max(1, xpix // cols) if good_w else gcw
+            ch = max(1, ypix // rows) if good_h else gch
+            self._last_good_cell = (cw, ch)
+
+    def request_pixel_size(self) -> None:
+        # CSI 14t requests terminal window size in pixels; response is CSI 4 ; h ; w t
+        try:
+            self.write(esc("[14t"))
+        except Exception:
+            pass
+
+    def set_reported_pixel_size(self, pixel_w: int, pixel_h: int) -> None:
+        if pixel_w > 0 and pixel_h > 0:
+            self._reported_pixel_size = (pixel_w, pixel_h)
 
     def move_to(self, row1: int, col1: int) -> None:
         self.write(esc(f"[{max(1,row1)};{max(1,col1)}H"))
@@ -378,8 +495,10 @@ class BrowserApp:
         self._download_task = None
         self._xfer_samples: deque[tuple[float, int]] = deque()
         self._frame_times: deque[float] = deque()
+        self._last_layout_log = None
 
     def compute_layout(self) -> None:
+        old = (self.img_w, self.img_h, self.status_rows)
         ts = self.term.size
         avail_pixel_h = ts.pixel_h - (self.status_rows * ts.cell_h)
         avail_pixel_w = ts.pixel_w
@@ -393,12 +512,16 @@ class BrowserApp:
         self.img_origin_x = 0
         self.img_origin_y = 0
         try:
-            with open("/tmp/tchrome-layout.log", "a") as f:
-                f.write(
-                    f"layout term={ts.cols}x{ts.rows} cells "
-                    f"px={ts.pixel_w}x{ts.pixel_h} cell={ts.cell_w}x{ts.cell_h} "
-                    f"viewport={self.viewport_w}x{self.viewport_h}\n"
-                )
+            raw = getattr(self.term, "_last_raw", None)
+            log_line = (
+                f"layout term={ts.cols}x{ts.rows} cells "
+                f"px={ts.pixel_w}x{ts.pixel_h} cell={ts.cell_w}x{ts.cell_h} "
+                f"viewport={self.viewport_w}x{self.viewport_h} raw={raw}\n"
+            )
+            if log_line != self._last_layout_log:
+                self._last_layout_log = log_line
+                with open("tchrome-layout.log", "a") as f:
+                    f.write(log_line)
         except Exception:
             pass
 
@@ -588,6 +711,39 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             try:
                 raw = base64.b64decode(b64)
                 img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
+                old_layout = (self.img_w, self.img_h)
+                self.term.refresh_size()
+                self.compute_layout()
+                if (self.img_w, self.img_h) != old_layout:
+                    self._last_frame_hash = None
+                    self.term.clear()
+                    if self.cdp:
+                        try:
+                            await self.send("Emulation.setDeviceMetricsOverride", {
+                                "width": self.viewport_w,
+                                "height": self.viewport_h,
+                                "deviceScaleFactor": 1,
+                                "mobile": False,
+                                "screenWidth": self.viewport_w,
+                                "screenHeight": self.viewport_h,
+                            })
+                            if self._screencast:
+                                try:
+                                    await self.send("Page.stopScreencast")
+                                except Exception:
+                                    pass
+                                try:
+                                    await self.send("Page.startScreencast", {
+                                        "format": "jpeg",
+                                        "quality": self.args.quality,
+                                        "maxWidth": self.viewport_w,
+                                        "maxHeight": self.viewport_h,
+                                        "everyNthFrame": 1,
+                                    })
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
                 if img.size != (self.img_w, self.img_h):
                     img = img.resize((self.img_w, self.img_h), Image.LANCZOS)
                 if self.args.skip_unchanged:
@@ -979,6 +1135,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                             break
                         seq = buf[: j + 1].decode("ascii", "replace")
                         buf = buf[j + 1:]
+                        m = re.match(r"^\x1b\[4;(\d+);(\d+)t$", seq)
+                        if m:
+                            self.term.set_reported_pixel_size(int(m.group(2)), int(m.group(1)))
+                            self.term.refresh_size()
+                            continue
                         if seq in SPECIAL_KEYS:
                             await self._handle_key(seq)
                         continue
@@ -1044,11 +1205,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             except asyncio.TimeoutError:
                 pass
             self.term.refresh_size()
+            self.term.request_pixel_size()
             cur = (self.term.size.cols, self.term.size.rows, self.term.size.pixel_w, self.term.size.pixel_h)
             if cur == last:
                 continue
             last = cur
             self.compute_layout()
+            self._last_frame_hash = None
             self.term.clear()
             if self.cdp:
                 try:
@@ -1060,10 +1223,27 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         "screenWidth": self.viewport_w,
                         "screenHeight": self.viewport_h,
                     })
+                    if self._screencast:
+                        try:
+                            await self.send("Page.stopScreencast")
+                        except Exception:
+                            pass
+                        try:
+                            await self.send("Page.startScreencast", {
+                                "format": "jpeg",
+                                "quality": self.args.quality,
+                                "maxWidth": self.viewport_w,
+                                "maxHeight": self.viewport_h,
+                                "everyNthFrame": 1,
+                            })
+                        except Exception:
+                            pass
                 except Exception:
                     pass
-            if self.last_frame_bytes:
-                self._draw_frame(self.last_frame_bytes)
+            if self.status_rows > 0:
+                out = bytearray()
+                self._draw_status(out)
+                self.term.write(bytes(out))
 
     async def _video_detect_loop(self) -> None:
         await asyncio.sleep(2)
