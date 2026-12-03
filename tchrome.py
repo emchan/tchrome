@@ -1138,6 +1138,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 pass
 
     async def run(self) -> None:
+        if not shutil.which("img2sixel"):
+            raise RuntimeError(
+                "img2sixel not found. Install libsixel to render SIXEL graphics.\n"
+                "Examples:\n"
+                "  Debian/Ubuntu: sudo apt-get install -y libsixel-bin\n"
+                "  Fedora:        sudo dnf install -y libsixel\n"
+                "  Arch:          sudo pacman -S libsixel\n"
+                "  macOS:         brew install libsixel"
+            )
         self.term.enter()
         try:
             await self.setup_browser()
