@@ -158,11 +158,16 @@ class Terminal:
 
 # --- Sixel encoding ----------------------------------------------------------
 
-def encode_sixel_png(png_bytes: bytes) -> bytes:
+def encode_sixel_png(png_bytes: bytes, colors: int = 256, dither: str = "auto") -> bytes:
     """Encode PNG bytes to a sixel DCS sequence using img2sixel."""
     # img2sixel reads stdin with '-'
+    cmd = ["img2sixel", "-"]
+    if colors and colors != 256:
+        cmd.extend(["-p", str(colors)])
+    if dither and dither != "auto":
+        cmd.extend(["-d", dither])
     p = subprocess.run(
-        ["img2sixel", "-"],
+        cmd,
         input=png_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -591,7 +596,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._last_frame_hash = frame_hash
                 buf = __import__("io").BytesIO()
                 img.save(buf, format="PNG")
-                sixel = encode_sixel_png(buf.getvalue())
+                sixel = encode_sixel_png(
+                    buf.getvalue(),
+                    colors=self.args.sixel_colors,
+                    dither=self.args.sixel_dither,
+                )
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
             except Exception as e:
@@ -1353,7 +1362,13 @@ def main() -> None:
     ap.add_argument("--debug-mouse", action="store_true", help="Log mouse mapping to stderr")
     ap.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (needed in some containers)")
     ap.add_argument("--no-skip-unchanged", action="store_true", help="Do not skip unchanged frames (by default unchanged frames are skipped)")
+    ap.add_argument("--sixel-colors", type=int, default=64, help="Sixel palette size passed to img2sixel -p (default: 64, use 256 for full palette)")
+    ap.add_argument("--sixel-dither", default="none", help="img2sixel dithering: auto, none, fs, atkinson, etc. (default: none)")
+    ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
     args = ap.parse_args()
+    if args.hq:
+        args.sixel_colors = 256
+        args.sixel_dither = "auto"
     args.skip_unchanged = not args.no_skip_unchanged
     args.url = normalize_url(args.url)
 
