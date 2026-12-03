@@ -98,13 +98,13 @@ def query_terminal_size(
     if stale_y:
         ypix = 0
 
-    # Prefer terminal-reported pixel size (e.g. CSI 14t) when ioctl pixels are
-    # missing or stale.
+    # Prefer terminal-reported pixel size (e.g. CSI 14t) over ioctl pixels.
+    # ioctl xpixel/ypixel is often stale/fake (e.g. constant 640x480).
     if reported_pixel_size:
         rw, rh = reported_pixel_size
-        if xpix <= 0 and rw > 0:
+        if rw > 0:
             xpix = rw
-        if ypix <= 0 and rh > 0:
+        if rh > 0:
             ypix = rh
 
     if cell_override:
@@ -1136,6 +1136,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         if m:
                             self.term.set_reported_pixel_size(int(m.group(2)), int(m.group(1)))
                             self.term.refresh_size()
+                            tlog(f"csi14t {m.group(2)}x{m.group(1)}")
                             continue
                         if seq in SPECIAL_KEYS:
                             await self._handle_key(seq)
@@ -1188,6 +1189,47 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         finally:
             loop.remove_reader(self.term.fd)
 
+    async def _apply_layout_change(self, force: bool = False) -> bool:
+        old = (self.img_w, self.img_h)
+        self.compute_layout()
+        if not force and (self.img_w, self.img_h) == old:
+            return False
+        tlog(f"layout apply {old[0]}x{old[1]} -> {self.img_w}x{self.img_h} force={force}")
+        self._last_frame_hash = None
+        self.term.clear()
+        if self.cdp:
+            try:
+                await self.send("Emulation.setDeviceMetricsOverride", {
+                    "width": self.viewport_w,
+                    "height": self.viewport_h,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                    "screenWidth": self.viewport_w,
+                    "screenHeight": self.viewport_h,
+                })
+                if self._screencast:
+                    try:
+                        await self.send("Page.stopScreencast")
+                    except Exception:
+                        pass
+                    try:
+                        await self.send("Page.startScreencast", {
+                            "format": "jpeg",
+                            "quality": self.args.quality,
+                            "maxWidth": self.viewport_w,
+                            "maxHeight": self.viewport_h,
+                            "everyNthFrame": 1,
+                        })
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if self.status_rows > 0:
+            out = bytearray()
+            self._draw_status(out)
+            self.term.write(bytes(out))
+        return True
+
     async def _resize_loop(self) -> None:
         sig_q: asyncio.Queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
@@ -1195,52 +1237,24 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             loop.add_signal_handler(signal.SIGWINCH, lambda: sig_q.put_nowait(True))
         except Exception:
             pass
-        last = (self.term.size.cols, self.term.size.rows, self.term.size.pixel_w, self.term.size.pixel_h)
+        last_layout = (self.img_w, self.img_h)
+        first = True
         while self.running:
-            try:
-                await asyncio.wait_for(sig_q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                pass
+            if first:
+                first = False
+            else:
+                try:
+                    await asyncio.wait_for(sig_q.get(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
             self.term.refresh_size()
             self.term.request_pixel_size()
-            cur = (self.term.size.cols, self.term.size.rows, self.term.size.pixel_w, self.term.size.pixel_h)
-            if cur == last:
-                continue
-            last = cur
             self.compute_layout()
-            self._last_frame_hash = None
-            self.term.clear()
-            if self.cdp:
-                try:
-                    await self.send("Emulation.setDeviceMetricsOverride", {
-                        "width": self.viewport_w,
-                        "height": self.viewport_h,
-                        "deviceScaleFactor": 1,
-                        "mobile": False,
-                        "screenWidth": self.viewport_w,
-                        "screenHeight": self.viewport_h,
-                    })
-                    if self._screencast:
-                        try:
-                            await self.send("Page.stopScreencast")
-                        except Exception:
-                            pass
-                        try:
-                            await self.send("Page.startScreencast", {
-                                "format": "jpeg",
-                                "quality": self.args.quality,
-                                "maxWidth": self.viewport_w,
-                                "maxHeight": self.viewport_h,
-                                "everyNthFrame": 1,
-                            })
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-            if self.status_rows > 0:
-                out = bytearray()
-                self._draw_status(out)
-                self.term.write(bytes(out))
+            cur_layout = (self.img_w, self.img_h)
+            if cur_layout == last_layout:
+                continue
+            last_layout = cur_layout
+            await self._apply_layout_change(force=True)
 
     async def _video_detect_loop(self) -> None:
         await asyncio.sleep(2)
@@ -1494,10 +1508,21 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             sys.stderr.flush()
             time.sleep(1.5)
         self.term.enter()
+        input_task = asyncio.create_task(self._input_loop())
         try:
             await self.setup_browser()
-            await asyncio.gather(self._input_loop(), self._resize_loop(), self._video_detect_loop())
+            await asyncio.sleep(0.2)
+            await self._apply_layout_change()
+            async def _late_apply():
+                for _ in range(5):
+                    await asyncio.sleep(1.0)
+                    if self.running:
+                        await self._apply_layout_change()
+            asyncio.create_task(_late_apply())
+            await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop())
         finally:
+            if not input_task.done():
+                input_task.cancel()
             try:
                 if self.cdp:
                     await self.cdp.close()
