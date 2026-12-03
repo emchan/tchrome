@@ -158,8 +158,8 @@ class Terminal:
 
 # --- Sixel encoding ----------------------------------------------------------
 
-def encode_sixel_png(png_bytes: bytes, colors: int = 256, dither: str = "auto") -> bytes:
-    """Encode PNG bytes to a sixel DCS sequence using img2sixel."""
+def encode_sixel(image_bytes: bytes, colors: int = 256, dither: str = "auto") -> bytes:
+    """Encode image bytes to a sixel DCS sequence using img2sixel."""
     # img2sixel reads stdin with '-'
     cmd = ["img2sixel", "-"]
     if colors and colors != 256:
@@ -168,7 +168,7 @@ def encode_sixel_png(png_bytes: bytes, colors: int = 256, dither: str = "auto") 
         cmd.extend(["-d", dither])
     p = subprocess.run(
         cmd,
-        input=png_bytes,
+        input=image_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -596,8 +596,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         return
                     self._last_frame_hash = frame_hash
                 buf = __import__("io").BytesIO()
-                img.save(buf, format="PNG")
-                sixel = encode_sixel_png(
+                img.save(buf, format="JPEG", quality=95)
+                sixel = encode_sixel(
                     buf.getvalue(),
                     colors=self.args.sixel_colors,
                     dither=self.args.sixel_dither,
