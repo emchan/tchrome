@@ -24,6 +24,7 @@ import sys
 import termios
 import time
 import tty
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -368,6 +369,7 @@ class BrowserApp:
         self._last_video_detect = 0.0
         self.download_progress = ""
         self._download_task = None
+        self._xfer_samples: deque[tuple[float, int]] = deque()
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -605,6 +607,30 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 await asyncio.sleep(0.5)
             await asyncio.sleep(0.1)
 
+    def _record_xfer(self, nbytes: int) -> None:
+        now = time.monotonic()
+        self._xfer_samples.append((now, nbytes))
+        cutoff = now - 5.0
+        while self._xfer_samples and self._xfer_samples[0][0] < cutoff:
+            self._xfer_samples.popleft()
+
+    def _xfer_rate_str(self) -> str:
+        if not self._xfer_samples:
+            return "0 kB/s"
+        now = time.monotonic()
+        cutoff = now - 5.0
+        while self._xfer_samples and self._xfer_samples[0][0] < cutoff:
+            self._xfer_samples.popleft()
+        if len(self._xfer_samples) < 2:
+            # single sample - show instantaneous-ish estimate
+            total = sum(b for _, b in self._xfer_samples)
+            return f"{total / 1024:.0f} kB/s"
+        total = sum(b for _, b in self._xfer_samples)
+        elapsed = now - self._xfer_samples[0][0]
+        if elapsed <= 0:
+            return "0 kB/s"
+        return f"{total / elapsed / 1024:.0f} kB/s"
+
     def _draw_frame(self, sixel: bytes) -> None:
         ts = self.term.size
         # Move to image origin (1-based rows/cols)
@@ -617,19 +643,22 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # Draw status bar
         if self.status_rows > 0:
             self._draw_status(out)
-        self.term.write(bytes(out))
+        data = bytes(out)
+        self._record_xfer(len(data))
+        self.term.write(data)
 
     def _draw_status(self, out: bytearray) -> None:
         ts = self.term.size
         status_row = ts.rows
         url = self.url
         extra = f" | {self.status_msg}" if getattr(self, "status_msg", "") else ""
-        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit{extra} "
+        rate = self._xfer_rate_str()
+        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
             if avail > 10:
                 url2 = url[:avail] + "..."
-                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | Ctrl-Q quit{extra} "
+                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | {rate} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
         # record clickable regions (1-based cols)
         idx = msg.find("yt-dlp:")
