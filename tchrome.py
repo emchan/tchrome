@@ -1032,43 +1032,84 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return best_url
 
         async def _run():
-            try:
-                candidates = [url] if url else (self.video_urls[:] or [self.url])
-                candidates = [c for c in candidates if c]
-                if not candidates:
-                    self.status_msg = "yt-dlp: no video URL found"
+            page_url = self.url
+            candidates = [url] if url else (self.video_urls[:] or [self.url])
+            candidates = [c for c in candidates if c]
+            if not candidates:
+                self.status_msg = "yt-dlp: no video URL found"
+                self._refresh_status()
+                return
+            self.status_msg = "yt-dlp: selecting 720p..."
+            self._refresh_status()
+            target = await _pick_closest_720(candidates) if len(candidates) > 1 else candidates[0]
+
+            attempt = 0
+            while self.running:
+                if self.url != page_url:
+                    self.status_msg = "yt-dlp: cancelled (page navigated)"
                     self._refresh_status()
                     return
-                self.status_msg = "yt-dlp: selecting 720p..."
+                attempt += 1
+                self.status_msg = f"yt-dlp: starting... (attempt {attempt})"
                 self._refresh_status()
-                target = await _pick_closest_720(candidates) if len(candidates) > 1 else candidates[0]
-                self.status_msg = "yt-dlp: starting..."
-                self._refresh_status()
-                proc = await asyncio.create_subprocess_exec(
-                    ytdlp, "-S", "res:720",
-                    "-f", "bestvideo*+bestaudio/best",
-                    "-o", "downloads/%(title)s [%(id)s].%(ext)s",
-                    "--newline", "--no-playlist", target,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                assert proc.stdout
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        break
-                    s = line.decode("utf-8", "replace").strip()
-                    m = re.search(r"(\d+(?:\.\d+)?)%", s)
-                    if m and "download" in s.lower():
-                        self.status_msg = f"yt-dlp: {m.group(1)}%"
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        ytdlp, "-S", "res:720",
+                        "-f", "bestvideo*+bestaudio/best",
+                        "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                        "--newline", "--no-playlist", "--continue",
+                        target,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    assert proc.stdout
+                    while True:
+                        if self.url != page_url:
+                            proc.terminate()
+                            try:
+                                await proc.wait()
+                            except Exception:
+                                pass
+                            self.status_msg = "yt-dlp: cancelled (page navigated)"
+                            self._refresh_status()
+                            return
+                        line = await proc.stdout.readline()
+                        if not line:
+                            break
+                        s = line.decode("utf-8", "replace").strip()
+                        m = re.search(r"(\d+(?:\.\d+)?)%", s)
+                        if m and "download" in s.lower():
+                            self.status_msg = f"yt-dlp: {m.group(1)}%"
+                            self._refresh_status()
+                    rc = await proc.wait()
+                    if rc == 0:
+                        self.status_msg = "yt-dlp: done"
                         self._refresh_status()
-                rc = await proc.wait()
-                if rc == 0:
-                    self.status_msg = "yt-dlp: done"
-                else:
-                    self.status_msg = f"yt-dlp: failed ({rc})"
-            except Exception as e:
-                self.status_msg = f"yt-dlp: error {e}"
+                        return
+                    err = f"failed ({rc})"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    err = f"error {e}"
+
+                # Track partial/failed download and retry every 10s, up to 3 attempts
+                if attempt >= 3:
+                    self.status_msg = f"yt-dlp: {err}, gave up after 3 attempts"
+                    self._refresh_status()
+                    return
+                for remaining in range(10, 0, -1):
+                    if not self.running:
+                        self.status_msg = f"yt-dlp: {err}"
+                        self._refresh_status()
+                        return
+                    if self.url != page_url:
+                        self.status_msg = "yt-dlp: cancelled (page navigated)"
+                        self._refresh_status()
+                        return
+                    self.status_msg = f"yt-dlp: {err}, retrying in {remaining}s (attempt {attempt}/3)"
+                    self._refresh_status()
+                    await asyncio.sleep(1)
+            self.status_msg = "yt-dlp: stopped"
             self._refresh_status()
 
         self._download_task = asyncio.create_task(_run())
