@@ -1109,7 +1109,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History", "Close"]
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1306,7 +1306,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._close_menu()
                 await self._add_bookmark()
                 return
-            if choice == "History":
+            if choice == "History (h)":
                 items = await self._get_browser_history_items()
                 menu["mode"] = "history"
                 menu["title"] = "History"
@@ -1613,7 +1613,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 elif choice == "Add Bookmark (a)":
                     self._close_menu()
                     await self._add_bookmark()
-                elif choice == "History":
+                elif choice == "History (h)":
                     items = await self._get_browser_history_items()
                     menu["mode"] = "history"
                     menu["title"] = "History"
@@ -2048,12 +2048,17 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
             if key == "Q":
                 await self._debug_quit()
+                return
+            if key == "h":
+                items = await self._get_browser_history_items()
+                self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
+                self._draw_menu()
                 return
             if key == "d":
                 if self.cdp:
