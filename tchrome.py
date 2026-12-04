@@ -880,9 +880,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 else:
                     self._content_rect = (0, 0, self.img_w, self.img_h)
                 self._last_img = img
-                if getattr(self.args, "retro_green", False):
-                    gray = img.convert("L")
-                    img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+                img = self._apply_retro_mode(img)
                 if self.args.skip_unchanged:
                     frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
                     if frame_hash == self._last_frame_hash:
@@ -988,8 +986,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         rate = self._xfer_rate_str()
         fps = self._fps_str()
         display_url = url
-        green = bool(getattr(self.args, "retro_green", False))
-        brand = " tchrome[G]" if green else " tchrome"
+        mode = getattr(self.args, "retro_mode", "none")
+        brand = " tchrome[G]" if mode == "green" else " tchrome[A]" if mode == "amber" else " tchrome"
         msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
@@ -1016,6 +1014,17 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         out += esc("[7m")
         out += msg.encode("utf-8", errors="replace")
         out += esc("[0m")
+
+    def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
+        mode = getattr(self.args, "retro_mode", "none")
+        if mode == "green":
+            gray = img.convert("L")
+            return Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+        if mode == "amber":
+            gray = img.convert("L")
+            amber_g = gray.point(lambda p: int(p * 176 / 255))
+            return Image.merge("RGB", (gray, amber_g, Image.new("L", img.size, 0)))
+        return img
 
     def _log_status(self, text: str) -> None:
         # Write to stderr to avoid corrupting sixel stream
@@ -1499,15 +1508,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     return
                 br = getattr(self, "_status_brand_range", None)
                 if br and br[0] <= col <= br[1]:
-                    self.args.retro_green = not bool(getattr(self.args, "retro_green", False))
+                    modes = ["none", "green", "amber"]
+                    cur = getattr(self.args, "retro_mode", "none")
+                    nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "green"
+                    self.args.retro_mode = nxt
                     self._last_frame_hash = None
-                    self.status_msg = "green: on" if self.args.retro_green else "green: off"
+                    self.status_msg = f"retro: {nxt}"
                     if self._last_img is not None:
                         try:
-                            img = self._last_img
-                            if getattr(self.args, "retro_green", False):
-                                gray = img.convert("L")
-                                img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+                            img = self._apply_retro_mode(self._last_img)
                             if self.args.skip_unchanged:
                                 self._last_frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
                             sixel = encode_sixel(
@@ -2320,11 +2329,18 @@ def main() -> None:
     ap.add_argument("--sixel-encoder", choices=["auto", "libsixel", "img2sixel"], default="auto", help="Sixel encoder: auto (prefer libsixel if available), libsixel, or img2sixel (default: auto)")
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
     ap.add_argument("--retro-green", action="store_true", help="Retro monochrome green display mode")
+    ap.add_argument("--retro-amber", action="store_true", help="Retro monochrome amber display mode")
     args = ap.parse_args()
     if args.hq:
         args.sixel_colors = 256
         args.sixel_dither = "auto"
     args.skip_unchanged = not args.no_skip_unchanged
+    if getattr(args, "retro_amber", False):
+        args.retro_mode = "amber"
+    elif getattr(args, "retro_green", False):
+        args.retro_mode = "green"
+    else:
+        args.retro_mode = "none"
     args.url = normalize_url(args.url)
 
     app = BrowserApp(args)
