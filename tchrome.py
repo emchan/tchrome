@@ -624,6 +624,7 @@ class BrowserApp:
         self._menu: Optional[dict] = None
         self._history: list[str] = []
         self._last_find_query = ""
+        self._scroll_positions: dict[str, tuple[float, float, str]] = {}
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -825,7 +826,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         elif method == "Runtime.executionContextCreated":
             pass
         elif method == "Page.loadEventFired":
-            pass
+            asyncio.create_task(self._restore_scroll_position(self.url))
 
     async def _handle_frame(self, b64: str) -> None:
         if self.frame_lock.locked():
@@ -1242,6 +1243,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         return
 
     async def _navigate_to(self, url: str) -> None:
+        await self._save_scroll_position()
         url = normalize_url(url)
         self.args.url = url
         nav_url = self._prepare_nav_url(url)
@@ -1258,6 +1260,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     async def _nav_back_forward(self, direction: str) -> None:
         if not self.cdp:
             return
+        await self._save_scroll_position()
         try:
             hist = await self.send("Page.getNavigationHistory")
             entries = hist.get("entries", [])
@@ -1414,6 +1417,57 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             await self.send("Runtime.evaluate", {"expression": expr})
         except Exception:
             pass
+
+    async def _save_scroll_position(self) -> None:
+        if not self.cdp or not self.url:
+            return
+        js = """
+(() => {
+  const b = document.body;
+  const e = document.documentElement;
+  const sig = ((b ? b.innerText.length : 0) + ":" + (e ? e.scrollHeight : 0) + ":" + (document.title || ""));
+  return {x: window.scrollX || 0, y: window.scrollY || 0, sig};
+})()
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            v = r.get("result", {}).get("value") or {}
+            self._scroll_positions[self.url] = (float(v.get("x", 0)), float(v.get("y", 0)), str(v.get("sig", "")))
+        except Exception:
+            pass
+
+    async def _restore_scroll_position(self, url: str) -> None:
+        if not self.cdp:
+            return
+        entry = self._scroll_positions.get(url)
+        if not entry:
+            return
+        x, y, old_sig = entry
+        if y <= 0 and x <= 0:
+            return
+        js_sig = """
+(() => {
+  const b = document.body;
+  const e = document.documentElement;
+  return ((b ? b.innerText.length : 0) + ":" + (e ? e.scrollHeight : 0) + ":" + (document.title || ""));
+})()
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js_sig, "returnByValue": True})
+            sig = str(r.get("result", {}).get("value") or "")
+            if old_sig and sig != old_sig:
+                return
+            await self.send("Runtime.evaluate", {"expression": f"window.scrollTo({{top:{int(y)},left:{int(x)},behavior:'instant'}})"})
+        except Exception:
+            pass
+
+    async def _scroll_save_loop(self) -> None:
+        while self.running:
+            try:
+                await self._save_scroll_position()
+            except Exception:
+                pass
+            await asyncio.sleep(2)
 
     async def detect_videos(self) -> list[str]:
         """Detect video URLs on the current page that yt-dlp may be able to download."""
@@ -1642,7 +1696,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -1657,6 +1711,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if key == "o":
                 self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                 self._draw_menu()
+                return
+            if key == "r":
+                if self.cdp:
+                    await self._save_scroll_position()
+                    try:
+                        await self.send("Page.reload", {"ignoreCache": False})
+                    except Exception as e:
+                        self.status_msg = f"reload err: {e}"
+                        self._refresh_status()
                 return
             if key == "n":
                 if self.cdp and self._last_find_query:
@@ -2274,7 +2337,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     if self.running:
                         await self._apply_layout_change()
             asyncio.create_task(_late_apply())
-            await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop())
+            await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop(), self._scroll_save_loop())
         finally:
             if not input_task.done():
                 input_task.cancel()
