@@ -1052,8 +1052,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.write(text + "\n")
         sys.stderr.flush()
 
+    def _main_menu_items(self) -> list[str]:
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History", "Close"]
+
     async def _open_nav_menu(self) -> None:
-        self._menu = {"mode": "main", "selected": 0, "items": ["Go to URL...", "Back", "Forward", "History", "Close"], "input": ""}
+        self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
         self._draw_menu()
 
     async def _open_find_prompt(self) -> None:
@@ -1079,7 +1082,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return [f"Find: {menu.get('input','')}", "Enter=find  Esc=cancel"]
         if menu["mode"] == "history":
             items = menu.get("items", [])
-            lines = ["History (Enter=open, Esc=back)"]
+            title = menu.get("title", "History")
+            lines = [f"{title} (Enter=open, Esc=back)"]
             for i, it in enumerate(items[:8]):
                 prefix = "> " if i == menu.get("selected", 0) else "  "
                 label = it.get("label", it) if isinstance(it, dict) else str(it)
@@ -1129,7 +1133,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             else:
                 menu["mode"] = "main"
                 menu["selected"] = 0
-                menu["items"] = ["Go to URL...", "Back", "Forward", "History", "Close"]
+                menu["items"] = self._main_menu_items()
                 self._draw_menu()
             return
 
@@ -1197,10 +1201,14 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         try:
                             await self.send("Page.navigateToHistoryEntry", {"entryId": item["entryId"]})
                         except Exception:
-                            await self._navigate_to(item.get("url", ""))
+                            url = item.get("url", "")
+                            if url:
+                                await self._navigate_to(url)
                     else:
                         url = item.get("url", item) if isinstance(item, dict) else item
-                        await self._navigate_to(str(url))
+                        url = str(url)
+                        if url:
+                            await self._navigate_to(url)
                 return
             return
 
@@ -1217,12 +1225,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if key in ("\r", "\n"):
             sel = menu.get("selected", 0)
             choice = items[sel] if 0 <= sel < len(items) else ""
-            if choice == "Go to URL...":
+            if choice == "Go to URL... (o)":
                 menu["mode"] = "url"
                 menu["input"] = self.url
                 self._draw_menu()
                 return
-            if choice == "Back":
+            if choice == "Back (Backspace)":
                 self._close_menu()
                 await self._nav_back_forward("back")
                 return
@@ -1230,9 +1238,22 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._close_menu()
                 await self._nav_back_forward("forward")
                 return
-            if choice == "History":
-                items = await self._get_history_items()
+            if choice == "Bookmarks (Ctrl-B)":
+                items = await self._get_bookmark_items()
                 menu["mode"] = "history"
+                menu["title"] = "Bookmarks"
+                menu["items"] = items
+                menu["selected"] = 0
+                self._draw_menu()
+                return
+            if choice == "Add Bookmark (a)":
+                self._close_menu()
+                await self._add_bookmark()
+                return
+            if choice == "History":
+                items = await self._get_browser_history_items()
+                menu["mode"] = "history"
+                menu["title"] = "History"
                 menu["items"] = items
                 menu["selected"] = 0
                 self._draw_menu()
@@ -1279,6 +1300,200 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._draw_status(out)
             self.term.write(bytes(out))
 
+    def _chrome_profile_base(self) -> str:
+        return getattr(self, "_profile_dir", os.path.abspath("chrome-profile"))
+
+    def _read_bookmarks(self) -> list[dict]:
+        import glob
+        base = self._chrome_profile_base()
+        candidates = [
+            os.path.join(base, "Default", "Bookmarks"),
+            os.path.join(base, "Bookmarks"),
+        ]
+        for p in glob.glob(os.path.join(base, "Profile *", "Bookmarks")):
+            if p not in candidates:
+                candidates.append(p)
+        items = []
+        seen = set()
+        for path in candidates:
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            roots = data.get("roots", {})
+            stack = list(roots.values())
+            while stack:
+                node = stack.pop()
+                if not isinstance(node, dict):
+                    continue
+                ntype = node.get("type")
+                if ntype == "url":
+                    url = (node.get("url") or "").strip()
+                    name = (node.get("name") or "").strip()
+                    if url and url not in seen:
+                        seen.add(url)
+                        label = f"{name} - {url}" if name and name != url else url
+                        items.append({"label": label, "url": url, "entryId": None})
+                for child in node.get("children", []) or []:
+                    stack.append(child)
+        return items[:50]
+
+    async def _get_bookmark_items(self) -> list[dict]:
+        items = await asyncio.to_thread(self._read_bookmarks)
+        return items or [{"label": "(no bookmarks found)", "url": "", "entryId": None}]
+
+    def _write_bookmark(self, url: str, title: str) -> tuple[bool, str]:
+        import glob
+        base = self._chrome_profile_base()
+        path = os.path.join(base, "Default", "Bookmarks")
+        if not os.path.isfile(path):
+            for p in glob.glob(os.path.join(base, "Profile *", "Bookmarks")):
+                path = p
+                break
+        if not os.path.isfile(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            data = {
+                "roots": {
+                    "bookmark_bar": {"children": [], "date_added": "0", "date_modified": "0", "id": "1", "name": "Bookmarks bar", "type": "folder"},
+                    "other": {"children": [], "date_added": "0", "date_modified": "0", "id": "2", "name": "Other bookmarks", "type": "folder"},
+                    "synced": {"children": [], "date_added": "0", "date_modified": "0", "id": "3", "name": "Mobile bookmarks", "type": "folder"},
+                },
+                "version": 1,
+            }
+        else:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception as e:
+                return False, f"bookmark read err: {e}"
+        roots = data.setdefault("roots", {})
+        bar = roots.setdefault("bookmark_bar", {"children": [], "type": "folder", "name": "Bookmarks bar", "id": "1", "date_added": "0", "date_modified": "0"})
+        children = bar.setdefault("children", [])
+        # avoid duplicates
+        for c in children:
+            if isinstance(c, dict) and c.get("type") == "url" and c.get("url") == url:
+                return False, "bookmark already exists"
+        # Chrome uses microseconds since 1601-01-01
+        epoch_1601 = 11644473600
+        now_us = str(int((time.time() + epoch_1601) * 1_000_000))
+        # pick next id
+        max_id = 0
+        stack = list(roots.values())
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                try:
+                    max_id = max(max_id, int(node.get("id", "0")))
+                except Exception:
+                    pass
+                for ch in node.get("children", []) or []:
+                    stack.append(ch)
+        node = {
+            "date_added": now_us,
+            "id": str(max_id + 1),
+            "name": title or url,
+            "type": "url",
+            "url": url,
+        }
+        children.append(node)
+        bar["date_modified"] = now_us
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            return True, "bookmark added"
+        except Exception as e:
+            return False, f"bookmark write err: {e}"
+
+    async def _add_bookmark(self) -> None:
+        url = (self.url or "").strip()
+        if not url:
+            self.status_msg = "bookmark: no url"
+            self._refresh_status()
+            return
+        title = (self.title or "").strip()
+        if not title and self.cdp:
+            try:
+                r = await self.send("Runtime.evaluate", {"expression": "document.title || ''", "returnByValue": True})
+                title = str(r.get("result", {}).get("value") or "").strip()
+            except Exception:
+                pass
+        ok, msg = await asyncio.to_thread(self._write_bookmark, url, title)
+        self.status_msg = msg
+        self._refresh_status()
+
+    def _read_browser_history(self) -> list[dict]:
+        import glob
+        import sqlite3
+        import tempfile
+        base = self._chrome_profile_base()
+        candidates = [
+            os.path.join(base, "Default", "History"),
+            os.path.join(base, "History"),
+        ]
+        for p in glob.glob(os.path.join(base, "Profile *", "History")):
+            if p not in candidates:
+                candidates.append(p)
+        items = []
+        seen = set()
+        for path in candidates:
+            if not os.path.isfile(path):
+                continue
+            rows = []
+            # Try immutable read-only first (works while Chrome is running)
+            for uri in (f"file:{path}?mode=ro&immutable=1",):
+                try:
+                    con = sqlite3.connect(uri, uri=True, timeout=1)
+                    try:
+                        cur = con.execute(
+                            "SELECT url, title, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 50"
+                        )
+                        rows = cur.fetchall()
+                    finally:
+                        con.close()
+                    if rows:
+                        break
+                except Exception:
+                    rows = []
+            if not rows:
+                # fallback: copy to temp
+                try:
+                    fd, tmp = tempfile.mkstemp(prefix="tchrome-hist-", suffix=".db")
+                    os.close(fd)
+                    shutil.copy2(path, tmp)
+                    try:
+                        con = sqlite3.connect(tmp, timeout=1)
+                        try:
+                            cur = con.execute(
+                                "SELECT url, title, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT 50"
+                            )
+                            rows = cur.fetchall()
+                        finally:
+                            con.close()
+                    finally:
+                        try:
+                            os.unlink(tmp)
+                        except Exception:
+                            pass
+                except Exception:
+                    rows = []
+            for url, title, _ts in rows:
+                url = (url or "").strip()
+                title = (title or "").strip()
+                if not url or url in seen:
+                    continue
+                seen.add(url)
+                label = f"{title} - {url}" if title and title != url else url
+                items.append({"label": label, "url": url, "entryId": None})
+        return items[:50]
+
+    async def _get_browser_history_items(self) -> list[dict]:
+        items = await asyncio.to_thread(self._read_browser_history)
+        return items or [{"label": "(no browser history found)", "url": "", "entryId": None}]
+
     async def _get_history_items(self) -> list[dict]:
         if not self.cdp:
             return [{"label": u, "url": u, "entryId": None} for u in reversed(self._history[-20:])]
@@ -1321,19 +1536,30 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if 0 <= item_idx < len(items):
                 menu["selected"] = item_idx
                 choice = items[item_idx]
-                if choice == "Go to URL...":
+                if choice == "Go to URL... (o)":
                     menu["mode"] = "url"
                     menu["input"] = self.url
                     self._draw_menu()
-                elif choice == "Back":
+                elif choice == "Back (Backspace)":
                     self._close_menu()
                     await self._nav_back_forward("back")
                 elif choice == "Forward":
                     self._close_menu()
                     await self._nav_back_forward("forward")
-                elif choice == "History":
-                    items = await self._get_history_items()
+                elif choice == "Bookmarks (Ctrl-B)":
+                    items = await self._get_bookmark_items()
                     menu["mode"] = "history"
+                    menu["title"] = "Bookmarks"
+                    menu["items"] = items
+                    menu["selected"] = 0
+                    self._draw_menu()
+                elif choice == "Add Bookmark (a)":
+                    self._close_menu()
+                    await self._add_bookmark()
+                elif choice == "History":
+                    items = await self._get_browser_history_items()
+                    menu["mode"] = "history"
+                    menu["title"] = "History"
                     menu["items"] = items
                     menu["selected"] = 0
                     self._draw_menu()
@@ -1356,10 +1582,14 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     try:
                         await self.send("Page.navigateToHistoryEntry", {"entryId": item["entryId"]})
                     except Exception:
-                        await self._navigate_to(item.get("url", ""))
+                        url = item.get("url", "")
+                        if url:
+                            await self._navigate_to(url)
                 else:
                     url = item.get("url", item) if isinstance(item, dict) else item
-                    await self._navigate_to(str(url))
+                    url = str(url)
+                    if url:
+                        await self._navigate_to(url)
             else:
                 self._draw_menu()
             return True
@@ -1696,7 +1926,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -1720,6 +1950,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception as e:
                         self.status_msg = f"reload err: {e}"
                         self._refresh_status()
+                return
+            if key == "a":
+                await self._add_bookmark()
                 return
             if key == "n":
                 if self.cdp and self._last_find_query:
@@ -1764,6 +1997,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 out = bytearray()
                 self._draw_status(out)
                 self.term.write(bytes(out))
+                return
+            if ch == "b" and not await self._is_editing_text():
+                items = await self._get_bookmark_items()
+                self._menu = {"mode": "history", "title": "Bookmarks", "selected": 0, "items": items, "input": ""}
+                self._draw_menu()
                 return
             await self.send("Input.dispatchKeyEvent", {
                 "type": "keyDown", "key": ch, "code": f"Key{ch.upper()}",
