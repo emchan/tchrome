@@ -36,7 +36,7 @@ from typing import Optional
 def tlog(msg: str) -> None:
     pass
 
-from PIL import Image
+from PIL import Image, ImageChops
 import websockets
 
 
@@ -607,6 +607,7 @@ class BrowserApp:
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
         self._last_img: Optional[Image.Image] = None
+        self._flicker_phase = 0
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -880,6 +881,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 else:
                     self._content_rect = (0, 0, self.img_w, self.img_h)
                 self._last_img = img
+                self._flicker_phase = (getattr(self, "_flicker_phase", 0) + 1) % 1000000
                 img = self._apply_retro_mode(img)
                 if self.args.skip_unchanged:
                     frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
@@ -987,7 +989,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         fps = self._fps_str()
         display_url = url
         mode = getattr(self.args, "retro_mode", "none")
-        brand = " tchrome[G]" if mode == "green" else " tchrome[A]" if mode == "amber" else " tchrome"
+        brand_map = {
+            "green": " tchrome[G]",
+            "amber": " tchrome[A]",
+            "green_flicker": " tchrome[GF]",
+            "amber_flicker": " tchrome[AF]",
+        }
+        brand = brand_map.get(mode, " tchrome")
         msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
@@ -1017,13 +1025,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
         mode = getattr(self.args, "retro_mode", "none")
-        if mode == "green":
-            gray = img.convert("L")
-            return Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
-        if mode == "amber":
-            gray = img.convert("L")
+        if mode == "none":
+            return img
+        gray = img.convert("L")
+        if mode in ("green", "green_flicker"):
+            img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+        elif mode in ("amber", "amber_flicker"):
             amber_g = gray.point(lambda p: int(p * 176 / 255))
-            return Image.merge("RGB", (gray, amber_g, Image.new("L", img.size, 0)))
+            img = Image.merge("RGB", (gray, amber_g, Image.new("L", img.size, 0)))
+        else:
+            return img
+        if mode in ("green_flicker", "amber_flicker"):
+            w, h = img.size
+            phase = getattr(self, "_flicker_phase", 0)
+            dark = 60
+            scan = Image.new("L", (1, h))
+            scan.putdata([255 if ((y + phase) % 2) == 0 else dark for y in range(h)])
+            scan = scan.resize((w, h), Image.NEAREST)
+            mask = Image.merge("RGB", (scan, scan, scan))
+            img = ImageChops.multiply(img, mask)
         return img
 
     def _log_status(self, text: str) -> None:
@@ -1508,7 +1528,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     return
                 br = getattr(self, "_status_brand_range", None)
                 if br and br[0] <= col <= br[1]:
-                    modes = ["none", "green", "amber"]
+                    modes = ["none", "green", "amber", "green_flicker", "amber_flicker"]
                     cur = getattr(self.args, "retro_mode", "none")
                     nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "green"
                     self.args.retro_mode = nxt
