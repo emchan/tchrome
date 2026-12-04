@@ -661,6 +661,8 @@ class BrowserApp:
         self._last_frame_hash: Optional[bytes] = None
         self._last_img: Optional[Image.Image] = None
         self._flicker_phase = 0
+        self._last_frame_draw = 0.0
+        self._min_frame_interval = 1.0 / 30.0
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -885,6 +887,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     async def _handle_frame(self, b64: str) -> None:
         if self.frame_lock.locked():
             return  # drop frame if busy
+        now = time.monotonic()
+        if now - self._last_frame_draw < self._min_frame_interval:
+            return
         async with self.frame_lock:
             try:
                 raw = base64.b64decode(b64)
@@ -944,6 +949,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._last_frame_hash = frame_hash
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
+                self._last_frame_draw = time.monotonic()
             except Exception as e:
                 self._log_status(f"frame err: {e}")
 
