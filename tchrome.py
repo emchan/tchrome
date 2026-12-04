@@ -1578,7 +1578,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -1589,6 +1589,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if key == "/":
                 if self.cdp:
                     await self._open_find_prompt()
+                return
+            if key == "o":
+                self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
+                self._draw_menu()
                 return
             if key == "n":
                 if self.cdp and self._last_find_query:
