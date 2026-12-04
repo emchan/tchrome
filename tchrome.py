@@ -1031,7 +1031,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             lines = ["History (Enter=open, Esc=back)"]
             for i, it in enumerate(items[:8]):
                 prefix = "> " if i == menu.get("selected", 0) else "  "
-                lines.append(f"{prefix}{it}")
+                label = it.get("label", it) if isinstance(it, dict) else str(it)
+                lines.append(f"{prefix}{label}")
             if not items:
                 lines.append("  (no history)")
             return lines
@@ -1117,9 +1118,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if key in ("\r", "\n"):
                 if items:
                     sel = max(0, min(menu.get("selected", 0), len(items) - 1))
-                    url = items[sel]
+                    item = items[sel]
                     self._close_menu()
-                    await self._navigate_to(url)
+                    if isinstance(item, dict) and item.get("entryId") is not None and self.cdp:
+                        try:
+                            await self.send("Page.navigateToHistoryEntry", {"entryId": item["entryId"]})
+                        except Exception:
+                            await self._navigate_to(item.get("url", ""))
+                    else:
+                        url = item.get("url", item) if isinstance(item, dict) else item
+                        await self._navigate_to(str(url))
                 return
             return
 
@@ -1150,9 +1158,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 await self._nav_back_forward("forward")
                 return
             if choice == "History":
-                hist = list(reversed(self._history[-20:]))
+                items = await self._get_history_items()
                 menu["mode"] = "history"
-                menu["items"] = hist
+                menu["items"] = items
                 menu["selected"] = 0
                 self._draw_menu()
                 return
@@ -1196,6 +1204,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._draw_status(out)
             self.term.write(bytes(out))
 
+    async def _get_history_items(self) -> list[dict]:
+        if not self.cdp:
+            return [{"label": u, "url": u, "entryId": None} for u in reversed(self._history[-20:])]
+        try:
+            hist = await self.send("Page.getNavigationHistory")
+            entries = hist.get("entries", [])
+            current = hist.get("currentIndex", 0)
+            items = []
+            for i, e in enumerate(entries):
+                url = e.get("url", "")
+                title = e.get("title", "")
+                label = url
+                if title and title != url:
+                    label = f"{title} - {url}"
+                if i == current:
+                    label = f"* {label}"
+                items.append({"label": label, "url": url, "entryId": e.get("id")})
+            items = list(reversed(items[-20:]))
+            return items or [{"label": u, "url": u, "entryId": None} for u in reversed(self._history[-20:])]
+        except Exception:
+            return [{"label": u, "url": u, "entryId": None} for u in reversed(self._history[-20:])]
+
     async def _handle_menu_mouse(self, col: int, row: int) -> bool:
         menu = self._menu
         if not menu:
@@ -1227,9 +1257,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._close_menu()
                     await self._nav_back_forward("forward")
                 elif choice == "History":
-                    hist = list(reversed(self._history[-20:]))
+                    items = await self._get_history_items()
                     menu["mode"] = "history"
-                    menu["items"] = hist
+                    menu["items"] = items
                     menu["selected"] = 0
                     self._draw_menu()
                 elif choice == "Close":
@@ -1245,9 +1275,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             item_idx = idx - 1
             if 0 <= item_idx < len(items):
                 menu["selected"] = item_idx
-                url = items[item_idx]
+                item = items[item_idx]
                 self._close_menu()
-                await self._navigate_to(url)
+                if isinstance(item, dict) and item.get("entryId") is not None and self.cdp:
+                    try:
+                        await self.send("Page.navigateToHistoryEntry", {"entryId": item["entryId"]})
+                    except Exception:
+                        await self._navigate_to(item.get("url", ""))
+                else:
+                    url = item.get("url", item) if isinstance(item, dict) else item
+                    await self._navigate_to(str(url))
             else:
                 self._draw_menu()
             return True
@@ -1426,6 +1463,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "button": btn_name, "buttons": 0, "clickCount": 1,
             })
 
+    async def _is_editing_text(self) -> bool:
+        if not self.cdp:
+            return False
+        js = """
+(() => {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") return true;
+  if (el.isContentEditable) return true;
+  return !!el.closest('[contenteditable="true"], [contenteditable=""]');
+})()
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            return bool(r.get("result", {}).get("value"))
+        except Exception:
+            return True
+
     async def _handle_key(self, key: str) -> None:
         if key == "\x11":  # Ctrl-Q
             tlog("quit via Ctrl-Q")
@@ -1434,6 +1490,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self._menu:
             await self._handle_menu_key(key)
             return
+        if key in ("\x7f", "\b"):
+            if not await self._is_editing_text():
+                await self._nav_back_forward("back")
+                return
         if not self.cdp:
             return
         # Ctrl keys
