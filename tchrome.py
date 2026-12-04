@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
 import json
@@ -144,6 +146,7 @@ class Terminal:
         self._last_good_cell: Optional[tuple[int, int]] = None
         self._stale_axes: tuple[bool, bool] = (False, False)
         self._reported_pixel_size: Optional[tuple[int, int]] = None
+        self._sixel_supported: Optional[bool] = None
         self.size, self._last_raw = query_terminal_size(
             fd, cell_override, self._last_raw, self._last_good_cell, self._stale_axes, self._reported_pixel_size
         )
@@ -174,6 +177,7 @@ class Terminal:
             + esc("[H")
         )
         self.request_pixel_size()
+        self.request_device_attributes()
         self.flush()
 
     def leave(self) -> None:
@@ -262,6 +266,15 @@ class Terminal:
         if pixel_w > 0 and pixel_h > 0:
             self._reported_pixel_size = (pixel_w, pixel_h)
 
+    def request_device_attributes(self) -> None:
+        try:
+            self.write(esc("[c"))
+        except Exception:
+            pass
+
+    def set_sixel_supported(self, supported: bool) -> None:
+        self._sixel_supported = supported
+
     def move_to(self, row1: int, col1: int) -> None:
         self.write(esc(f"[{max(1,row1)};{max(1,col1)}H"))
 
@@ -271,9 +284,101 @@ class Terminal:
 
 # --- Sixel encoding ----------------------------------------------------------
 
-def encode_sixel(image_bytes: bytes, colors: int = 256, dither: str = "auto") -> bytes:
-    """Encode image bytes to a sixel DCS sequence using img2sixel."""
-    # img2sixel reads stdin with '-'
+_LIBSIXEL = None
+_LIBSIXEL_TRIED = False
+_SIXEL_DIFFUSE = {
+    "auto": 0,
+    "none": 1,
+    "atkinson": 2,
+    "fs": 3,
+    "jajuni": 4,
+    "stucki": 5,
+    "burkes": 6,
+    "a_dither": 7,
+    "x_dither": 8,
+}
+
+
+def _load_libsixel():
+    global _LIBSIXEL, _LIBSIXEL_TRIED
+    if _LIBSIXEL_TRIED:
+        return _LIBSIXEL
+    _LIBSIXEL_TRIED = True
+    name = ctypes.util.find_library("sixel")
+    if not name:
+        return None
+    try:
+        lib = ctypes.CDLL(name)
+        SIXELSTATUS = ctypes.c_int
+        write_cb_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_char), ctypes.c_int, ctypes.c_void_p)
+        lib.sixel_output_new.argtypes = [ctypes.POINTER(ctypes.c_void_p), write_cb_t, ctypes.c_void_p, ctypes.c_void_p]
+        lib.sixel_output_new.restype = SIXELSTATUS
+        lib.sixel_output_unref.argtypes = [ctypes.c_void_p]
+        lib.sixel_output_unref.restype = None
+        lib.sixel_dither_new.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_void_p]
+        lib.sixel_dither_new.restype = SIXELSTATUS
+        lib.sixel_dither_initialize.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.sixel_dither_initialize.restype = SIXELSTATUS
+        lib.sixel_dither_set_diffusion_type.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.sixel_dither_set_diffusion_type.restype = None
+        lib.sixel_dither_unref.argtypes = [ctypes.c_void_p]
+        lib.sixel_dither_unref.restype = None
+        lib.sixel_encode.argtypes = [ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        lib.sixel_encode.restype = SIXELSTATUS
+        lib._sixel_write_cb_t = write_cb_t
+        _LIBSIXEL = lib
+    except Exception:
+        _LIBSIXEL = None
+    return _LIBSIXEL
+
+
+def libsixel_available() -> bool:
+    return _load_libsixel() is not None
+
+
+def _encode_sixel_libsixel(rgb_bytes: bytes, width: int, height: int, colors: int = 256, dither: str = "auto") -> bytes:
+    lib = _load_libsixel()
+    if lib is None:
+        raise RuntimeError("libsixel not available")
+    buf = bytearray()
+
+    @lib._sixel_write_cb_t
+    def write_cb(data, size, priv):
+        buf.extend(ctypes.string_at(data, size))
+        return size
+
+    out = ctypes.c_void_p()
+    rc = lib.sixel_output_new(ctypes.byref(out), write_cb, None, None)
+    if rc != 0:
+        raise RuntimeError(f"sixel_output_new failed: {rc}")
+    dither_ctx = ctypes.c_void_p()
+    try:
+        ncolors = max(2, min(256, int(colors or 256)))
+        rc = lib.sixel_dither_new(ctypes.byref(dither_ctx), ncolors, None)
+        if rc != 0:
+            raise RuntimeError(f"sixel_dither_new failed: {rc}")
+        pixels = (ctypes.c_ubyte * len(rgb_bytes)).from_buffer_copy(rgb_bytes)
+        SIXEL_PIXELFORMAT_RGB888 = 3
+        SIXEL_LARGE_AUTO = 0
+        SIXEL_REP_AUTO = 0
+        SIXEL_QUALITY_AUTO = 0
+        rc = lib.sixel_dither_initialize(dither_ctx, pixels, width, height, SIXEL_PIXELFORMAT_RGB888, SIXEL_LARGE_AUTO, SIXEL_REP_AUTO, SIXEL_QUALITY_AUTO)
+        if rc != 0:
+            raise RuntimeError(f"sixel_dither_initialize failed: {rc}")
+        diffuse = _SIXEL_DIFFUSE.get(str(dither).lower(), 0)
+        lib.sixel_dither_set_diffusion_type(dither_ctx, diffuse)
+        rc = lib.sixel_encode(pixels, width, height, 3, dither_ctx, out)
+        if rc != 0:
+            raise RuntimeError(f"sixel_encode failed: {rc}")
+    finally:
+        if dither_ctx:
+            lib.sixel_dither_unref(dither_ctx)
+        if out:
+            lib.sixel_output_unref(out)
+    return bytes(buf)
+
+
+def _encode_sixel_img2sixel(image_bytes: bytes, colors: int = 256, dither: str = "auto") -> bytes:
     cmd = ["img2sixel", "-"]
     if colors and colors != 256:
         cmd.extend(["-p", str(colors)])
@@ -288,6 +393,26 @@ def encode_sixel(image_bytes: bytes, colors: int = 256, dither: str = "auto") ->
     if p.returncode != 0:
         raise RuntimeError(f"img2sixel failed: {p.stderr.decode('utf-8', 'replace')[:200]}")
     return p.stdout
+
+
+def encode_sixel(rgb_bytes: bytes, width: int, height: int, colors: int = 256, dither: str = "auto", method: str = "auto") -> bytes:
+    """Encode raw RGB pixels to a sixel DCS sequence. Uses libsixel when available/requested, else img2sixel."""
+    if method == "libsixel":
+        return _encode_sixel_libsixel(rgb_bytes, width, height, colors, dither)
+    if method == "img2sixel":
+        buf = __import__("io").BytesIO()
+        Image.frombytes("RGB", (width, height), rgb_bytes).save(buf, format="JPEG", quality=95)
+        return _encode_sixel_img2sixel(buf.getvalue(), colors, dither)
+    # auto
+    lib = _load_libsixel()
+    if lib is not None:
+        try:
+            return _encode_sixel_libsixel(rgb_bytes, width, height, colors, dither)
+        except Exception:
+            pass
+    buf = __import__("io").BytesIO()
+    Image.frombytes("RGB", (width, height), rgb_bytes).save(buf, format="JPEG", quality=95)
+    return _encode_sixel_img2sixel(buf.getvalue(), colors, dither)
 
 
 # --- CDP client --------------------------------------------------------------
@@ -492,6 +617,7 @@ class BrowserApp:
         self._download_task = None
         self._xfer_samples: deque[tuple[float, int]] = deque()
         self._frame_times: deque[float] = deque()
+        self._exit_message = ""
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -745,12 +871,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     if frame_hash == self._last_frame_hash:
                         return
                     self._last_frame_hash = frame_hash
-                buf = __import__("io").BytesIO()
-                img.save(buf, format="JPEG", quality=95)
                 sixel = encode_sixel(
-                    buf.getvalue(),
+                    img.tobytes(),
+                    img.size[0],
+                    img.size[1],
                     colors=self.args.sixel_colors,
                     dither=self.args.sixel_dither,
+                    method=self.args.sixel_encoder,
                 )
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
@@ -1138,6 +1265,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                             self.term.refresh_size()
                             tlog(f"csi14t {m.group(2)}x{m.group(1)}")
                             continue
+                        m = re.match(r"^\x1b\[\?([0-9;]+)c$", seq)
+                        if m:
+                            attrs = {int(x) for x in m.group(1).split(";") if x.isdigit()}
+                            self.term.set_sixel_supported(4 in attrs)
+                            tlog(f"da1 {sorted(attrs)} sixel={4 in attrs}")
+                            continue
                         if seq in SPECIAL_KEYS:
                             await self._handle_key(seq)
                         continue
@@ -1473,9 +1606,22 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def run(self) -> None:
         tlog(f"run start url={self.args.url}")
-        if not shutil.which("img2sixel"):
+        enc = getattr(self.args, "sixel_encoder", "auto")
+        has_libsixel = libsixel_available()
+        has_img2sixel = shutil.which("img2sixel") is not None
+        if enc == "libsixel" and not has_libsixel:
             raise RuntimeError(
-                "img2sixel not found. Install libsixel to render SIXEL graphics.\n"
+                "libsixel library not found but --sixel-encoder=libsixel was requested.\n"
+                "Install libsixel runtime (e.g. libsixel1/libsixel) or use --sixel-encoder=img2sixel."
+            )
+        if enc == "img2sixel" and not has_img2sixel:
+            raise RuntimeError(
+                "img2sixel not found but --sixel-encoder=img2sixel was requested.\n"
+                "Install libsixel-bin or use --sixel-encoder=libsixel."
+            )
+        if enc == "auto" and not has_libsixel and not has_img2sixel:
+            raise RuntimeError(
+                "No SIXEL encoder found. Install libsixel (runtime) and/or img2sixel (libsixel-bin).\n"
                 "Examples:\n"
                 "  Debian/Ubuntu: sudo apt-get install -y libsixel-bin\n"
                 "  Fedora:        sudo dnf install -y libsixel\n"
@@ -1510,6 +1656,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self.term.enter()
         input_task = asyncio.create_task(self._input_loop())
         try:
+            for _ in range(10):
+                if self.term._sixel_supported is not None:
+                    break
+                await asyncio.sleep(0.05)
+            if self.term._sixel_supported is False:
+                self._exit_message = (
+                    "This terminal does not appear to support SIXEL graphics. "
+                    "tchrome requires a SIXEL-capable terminal (e.g. xterm -ti vt340, mlterm, foot, contour, WezTerm with SIXEL enabled).\n"
+                )
+                return
             await self.setup_browser()
             await asyncio.sleep(0.2)
             await self._apply_layout_change()
@@ -1538,6 +1694,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             except Exception:
                 pass
             self.term.leave()
+            if self._exit_message:
+                sys.stderr.write(self._exit_message)
+                sys.stderr.flush()
             # cleanup tmpdir
             # Profile persisted to ./chrome-profile
 
@@ -1588,6 +1747,7 @@ def main() -> None:
     ap.add_argument("--no-skip-unchanged", action="store_true", help="Do not skip unchanged frames (by default unchanged frames are skipped)")
     ap.add_argument("--sixel-colors", type=int, default=64, help="Sixel palette size passed to img2sixel -p (default: 64, use 256 for full palette)")
     ap.add_argument("--sixel-dither", default="none", help="img2sixel dithering: auto, none, fs, atkinson, etc. (default: none)")
+    ap.add_argument("--sixel-encoder", choices=["auto", "libsixel", "img2sixel"], default="auto", help="Sixel encoder: auto (prefer libsixel if available), libsixel, or img2sixel (default: auto)")
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
     args = ap.parse_args()
     if args.hq:

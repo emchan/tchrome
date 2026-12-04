@@ -96,7 +96,7 @@ Expected: compile succeeds, help prints, and `img2sixel` returns a SIXEL payload
 - Linux
 - A SIXEL-capable terminal emulator. Common options: xterm (`-ti vt340`), mlterm, foot, contour, WezTerm (SIXEL support varies by build/config). Kitty does not support SIXEL.
 - Chromium or Google Chrome binary
-- libsixel tools/libraries, specifically `img2sixel` on `PATH`
+- SIXEL encoder: libsixel runtime library (`libsixel.so`) for in-process encoding, or `img2sixel` on `PATH` as fallback (`--sixel-encoder=auto` prefers libsixel when available)
 
 ### Python
 
@@ -162,12 +162,18 @@ positional arguments:
   url                   URL to open (default: https://wikipedia.org)
 
 options:
-  --chrome CHROME       Path to Chromium/Chrome binary
-  --quality QUALITY     JPEG screencast quality, 1-100 (default: 70)
-  --cell-size W,H       Override terminal cell size in pixels (default fallback: 10,20)
-  --no-status           Hide status bar
-  --debug-mouse         Log mouse coordinate mapping to stderr
-  --no-sandbox          Pass --no-sandbox to Chromium (needed in some containers)
+  --chrome CHROME              Path to Chromium/Chrome binary
+  --quality QUALITY            JPEG screencast quality, 1-100 (default: 70)
+  --cell-size W,H              Override terminal cell size in pixels (default fallback: 10,20)
+  --no-status                  Hide status bar
+  --debug-mouse                Log mouse coordinate mapping to stderr
+  --no-sandbox                 Pass --no-sandbox to Chromium (needed in some containers)
+  --no-skip-unchanged          Do not skip unchanged frames (default: skip unchanged frames)
+  --sixel-colors N             Sixel palette size (default: 64; 256 for full palette)
+  --sixel-dither MODE          Sixel dithering: auto, none, fs, atkinson, etc. (default: none)
+  --sixel-encoder {auto,libsixel,img2sixel}
+                               SIXEL encoder backend (default: auto; prefers libsixel if available)
+  --hq                         High quality: full sixel palette and auto dithering
 ```
 
 Controls:
@@ -260,7 +266,7 @@ For every `Page.screencastFrame` event:
 1. Send `Page.screencastFrameAck` immediately (so Chromium can continue).
 2. Decode base64 JPEG frame.
 3. Resize with Pillow only if frame size differs from target.
-4. Encode PNG bytes to SIXEL by piping to `img2sixel -`.
+4. Encode pixels to SIXEL: prefer in-process `libsixel` (ctypes) when available/selected; fall back to piping image bytes to `img2sixel -`.
 5. Write SIXEL to terminal at image origin.
 
 ### 5. Terminal setup
@@ -389,7 +395,7 @@ These are the minimal steps to recreate this prototype.
    - On `Page.screencastFrame`, ack first.
    - Base64 decode JPEG.
    - Resize if needed.
-   - Pipe PNG/JPEG bytes to `img2sixel -`.
+   - Encode to SIXEL via libsixel (ctypes, if available) or pipe image bytes to `img2sixel -`.
    - Write SIXEL at top-left image origin.
    - Draw status bar on last row if enabled.
 
@@ -418,7 +424,7 @@ These are the minimal steps to recreate this prototype.
 
 This prototype is deliberately minimal. Known gaps:
 
-- **Performance**: shells out to `img2sixel` for every frame. A faster implementation should use libsixel via ctypes/cffi, keep a stable palette, and use body-only SIXEL updates after palette initialization (as vnt does).
+- **Performance**: optional in-process libsixel (ctypes) encoding is available (`--sixel-encoder=auto|libsixel|img2sixel`), but frames are still encoded full-frame and the libsixel path does not yet reuse a stable palette/body-only updates across frames.
 - **Full-frame only**: no dirty-rect/damage tracking; static pages can still cause unnecessary encode work.
 - **Keyboard coverage**: basic keys only; no full IME, clipboard integration, function/media keys, or robust modifier/layout handling.
 - **Mouse granularity**: terminal mouse is cell-granular; sub-cell positioning is limited.
@@ -431,7 +437,7 @@ This prototype is deliberately minimal. Known gaps:
 
 ### No image / garbled output
 
-- Confirm your terminal supports SIXEL.
+- Confirm your terminal supports SIXEL. `tchrome` checks device attributes (DA1) on startup and exits with a polite message if the terminal explicitly reports no SIXEL support.
 - Test SIXEL directly:
 
   ```bash
