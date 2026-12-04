@@ -606,6 +606,7 @@ class BrowserApp:
         self.frame_lock = asyncio.Lock()
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
+        self._last_img: Optional[Image.Image] = None
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -878,6 +879,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._content_rect = (off_x, off_y, new_w, new_h)
                 else:
                     self._content_rect = (0, 0, self.img_w, self.img_h)
+                self._last_img = img
+                if getattr(self.args, "retro_green", False):
+                    gray = img.convert("L")
+                    img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
                 if self.args.skip_unchanged:
                     frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
                     if frame_hash == self._last_frame_hash:
@@ -983,15 +988,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         rate = self._xfer_rate_str()
         fps = self._fps_str()
         display_url = url
-        msg = f" tchrome | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
+        green = bool(getattr(self.args, "retro_green", False))
+        brand = " tchrome[G]" if green else " tchrome"
+        msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
             if avail > 10:
                 display_url = url[:avail] + "..."
-                msg = f" tchrome | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
+                msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
         # record clickable regions (1-based cols)
-        prefix = " tchrome | "
+        bidx = msg.find(brand)
+        self._status_brand_range = (bidx + 1, bidx + len(brand)) if bidx >= 0 else None
+        prefix = f"{brand} | "
         uidx = msg.find(prefix)
         if uidx >= 0:
             ustart = uidx + len(prefix)
@@ -1487,6 +1496,32 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     handled = await self._handle_menu_mouse(col, m.get("row", 0))
                     if not handled:
                         self._close_menu()
+                    return
+                br = getattr(self, "_status_brand_range", None)
+                if br and br[0] <= col <= br[1]:
+                    self.args.retro_green = not bool(getattr(self.args, "retro_green", False))
+                    self._last_frame_hash = None
+                    self.status_msg = "green: on" if self.args.retro_green else "green: off"
+                    if self._last_img is not None:
+                        try:
+                            img = self._last_img
+                            if getattr(self.args, "retro_green", False):
+                                gray = img.convert("L")
+                                img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+                            if self.args.skip_unchanged:
+                                self._last_frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
+                            sixel = encode_sixel(
+                                img.tobytes(), img.size[0], img.size[1],
+                                colors=self.args.sixel_colors,
+                                dither=self.args.sixel_dither,
+                                method=self.args.sixel_encoder,
+                            )
+                            self.last_frame_bytes = sixel
+                            self._draw_frame(sixel)
+                        except Exception:
+                            self._refresh_status()
+                    else:
+                        self._refresh_status()
                     return
                 qr = getattr(self, "_status_quit_range", None)
                 if qr and qr[0] <= col <= qr[1]:
@@ -2284,6 +2319,7 @@ def main() -> None:
     ap.add_argument("--sixel-dither", default="none", help="img2sixel dithering: auto, none, fs, atkinson, etc. (default: none)")
     ap.add_argument("--sixel-encoder", choices=["auto", "libsixel", "img2sixel"], default="auto", help="Sixel encoder: auto (prefer libsixel if available), libsixel, or img2sixel (default: auto)")
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
+    ap.add_argument("--retro-green", action="store_true", help="Retro monochrome green display mode")
     args = ap.parse_args()
     if args.hq:
         args.sixel_colors = 256
