@@ -424,6 +424,8 @@ def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0) -> Image.Image
     if mode == "none":
         return img
     gray = img.convert("L")
+    if mode == "mono":
+        return Image.merge("RGB", (gray, gray, gray))
     if mode in ("green", "green_flicker"):
         img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
     elif mode in ("amber", "amber_flicker"):
@@ -1067,6 +1069,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "amber": " tchrome[A]",
             "green_flicker": " tchrome[GF]",
             "amber_flicker": " tchrome[AF]",
+            "mono": " tchrome[BW]",
         }
         brand = brand_map.get(mode, " tchrome")
         right = f"{self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit "
@@ -1095,10 +1098,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # record clickable regions (1-based cols)
         bidx = msg.find(brand)
         self._status_brand_range = (bidx + 1, bidx + len(brand)) if bidx >= 0 else None
-        prefix = f"{brand} | "
-        uidx = msg.find(prefix)
+        marker = f" | {display_url}"
+        uidx = msg.find(marker)
         if uidx >= 0:
-            ustart = uidx + len(prefix)
+            ustart = uidx + len(" | ")
             uend = ustart + len(display_url)
             self._status_url_range = (ustart + 1, uend)
         else:
@@ -1124,41 +1127,83 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._status_tab_ranges.append((idxp + 1, idxp + len(part), i))
                     search_from = idxp + len(part)
         out += esc(f"[{status_row};1H")
+        # build colored spans (0-based indexes)
+        spans = []
         if bidx >= 0:
-            before = msg[:bidx]
-            brand_plain = msg[bidx:bidx + len(brand)]
-            after = msg[bidx + len(brand):]
-            # color "tchrome" letters inside brand: " tch" + "re" + "me" + suffix
-            # brand_plain starts with space + "tchrome" + optional suffix like "[GF]"
-            def _color_brand(s: str) -> bytes:
-                # s like " tchrome[G]" or " tchrome"
-                prefix_space = ""
-                rest = s
-                if rest.startswith(" "):
-                    prefix_space = " "
-                    rest = rest[1:]
-                name = "tchrome"
-                if rest.startswith(name):
-                    suffix = rest[len(name):]
-                    colored = (
-                        esc("[0m") + esc("[32m") + "tch".encode("ascii") +
-                        esc("[37m") + "ro".encode("ascii") +
-                        esc("[33m") + "me".encode("ascii") +
-                        esc("[0m") + esc("[7m") + suffix.encode("utf-8", errors="replace")
-                    )
-                    return esc("[7m") + prefix_space.encode("ascii") + colored
-                return esc("[7m") + s.encode("utf-8", errors="replace")
-            out += esc("[7m") + before.encode("utf-8", errors="replace")
-            out += _color_brand(brand_plain)
-            out += after.encode("utf-8", errors="replace")
-            out += esc("[0m")
-        else:
-            out += esc("[7m")
-            out += msg.encode("utf-8", errors="replace")
-            out += esc("[0m")
+            spans.append((bidx, bidx + len(brand), "brand", None))
+        for start1, end1, tidx in getattr(self, "_status_tab_ranges", []):
+            spans.append((start1 - 1, end1, "tab", tidx))
+        spans.sort()
+
+        def _emit_brand(s: str) -> bytes:
+            prefix_space = ""
+            rest = s
+            if rest.startswith(" "):
+                prefix_space = " "
+                rest = rest[1:]
+            name = "tchrome"
+            if rest.startswith(name):
+                suffix = rest[len(name):]
+                return (
+                    esc("[0m") + prefix_space.encode("ascii") +
+                    esc("[32m") + b"tch" +
+                    esc("[37m") + b"ro" +
+                    esc("[33m") + b"me" +
+                    esc("[0m") + esc("[7m") + suffix.encode("utf-8", errors="replace")
+                )
+            return s.encode("utf-8", errors="replace")
+
+        def _emit_tab(s: str, tab_index: int) -> bytes:
+            if tab_index == self.active_tab:
+                return esc("[0m") + esc("[32m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
+            return s.encode("utf-8", errors="replace")
+
+        out += esc("[7m")
+        pos = 0
+        for start, end, kind, tidx in spans:
+            if start < pos or start > len(msg):
+                continue
+            if start > pos:
+                out += msg[pos:start].encode("utf-8", errors="replace")
+            chunk = msg[start:end]
+            if kind == "brand":
+                out += _emit_brand(chunk)
+            elif kind == "tab":
+                out += _emit_tab(chunk, tidx)
+            else:
+                out += chunk.encode("utf-8", errors="replace")
+            pos = end
+        if pos < len(msg):
+            out += msg[pos:].encode("utf-8", errors="replace")
+        out += esc("[0m")
 
     def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
         return apply_retro_mode(img, getattr(self.args, "retro_mode", "none"), getattr(self, "_flicker_phase", 0))
+
+    def _cycle_retro_mode(self) -> None:
+        modes = ["none", "green_flicker", "amber_flicker", "green", "amber", "mono"]
+        cur = getattr(self.args, "retro_mode", "none")
+        nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "green_flicker"
+        self.args.retro_mode = nxt
+        self._last_frame_hash = None
+        self.status_msg = f"retro: {nxt}"
+        if self._last_img is not None:
+            try:
+                img = self._apply_retro_mode(self._last_img)
+                if self.args.skip_unchanged:
+                    self._last_frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
+                sixel = encode_sixel(
+                    img.tobytes(), img.size[0], img.size[1],
+                    colors=self.args.sixel_colors,
+                    dither=self.args.sixel_dither,
+                    method=self.args.sixel_encoder,
+                )
+                self.last_frame_bytes = sixel
+                self._draw_frame(sixel)
+                return
+            except Exception:
+                pass
+        self._refresh_status()
 
     def _log_status(self, text: str) -> None:
         # Write to stderr to avoid corrupting sixel stream
@@ -1166,7 +1211,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Close"]
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Cycle Color Mode (c)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1369,6 +1414,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 menu["title"] = "History"
                 menu["items"] = items
                 menu["selected"] = 0
+                self._draw_menu()
+                return
+            if choice == "Cycle Color Mode (c)":
+                self._cycle_retro_mode()
                 self._draw_menu()
                 return
             if choice == "Close":
@@ -1770,6 +1819,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     menu["items"] = items
                     menu["selected"] = 0
                     self._draw_menu()
+                elif choice == "Cycle Color Mode (c)":
+                    self._cycle_retro_mode()
+                    self._draw_menu()
                 elif choice == "Close":
                     self._close_menu()
                 else:
@@ -2051,29 +2103,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     return
                 br = getattr(self, "_status_brand_range", None)
                 if br and br[0] <= col <= br[1]:
-                    modes = ["none", "green", "amber", "green_flicker", "amber_flicker"]
-                    cur = getattr(self.args, "retro_mode", "none")
-                    nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "green"
-                    self.args.retro_mode = nxt
-                    self._last_frame_hash = None
-                    self.status_msg = f"retro: {nxt}"
-                    if self._last_img is not None:
-                        try:
-                            img = self._apply_retro_mode(self._last_img)
-                            if self.args.skip_unchanged:
-                                self._last_frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
-                            sixel = encode_sixel(
-                                img.tobytes(), img.size[0], img.size[1],
-                                colors=self.args.sixel_colors,
-                                dither=self.args.sixel_dither,
-                                method=self.args.sixel_encoder,
-                            )
-                            self.last_frame_bytes = sixel
-                            self._draw_frame(sixel)
-                        except Exception:
-                            self._refresh_status()
-                    else:
-                        self._refresh_status()
+                    await self._open_nav_menu()
                     return
                 for start, end, idx in getattr(self, "_status_tab_ranges", []):
                     if start <= col <= end:
@@ -2086,7 +2116,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     return
                 ur = getattr(self, "_status_url_range", None)
                 if ur and ur[0] <= col <= ur[1]:
-                    await self._open_nav_menu()
+                    self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
+                    self._draw_menu()
                     return
                 yr = getattr(self, "_status_yt_range", None)
                 if yr and yr[0] <= col <= yr[1] and self.video_urls:
@@ -2221,12 +2252,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "t", "x", "1", "2", "3", "4") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
             if key == "Q":
                 await self._debug_quit()
+                return
+            if key == "c":
+                self._cycle_retro_mode()
                 return
             if key == "h":
                 items = await self._get_browser_history_items()
