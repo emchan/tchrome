@@ -1096,9 +1096,38 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         qidx = msg.find("Ctrl-Q quit")
         self._status_quit_range = (qidx + 1, qidx + len("Ctrl-Q quit")) if qidx >= 0 else None
         out += esc(f"[{status_row};1H")
-        out += esc("[7m")
-        out += msg.encode("utf-8", errors="replace")
-        out += esc("[0m")
+        if bidx >= 0:
+            before = msg[:bidx]
+            brand_plain = msg[bidx:bidx + len(brand)]
+            after = msg[bidx + len(brand):]
+            # color "tchrome" letters inside brand: " tch" + "re" + "me" + suffix
+            # brand_plain starts with space + "tchrome" + optional suffix like "[GF]"
+            def _color_brand(s: str) -> bytes:
+                # s like " tchrome[G]" or " tchrome"
+                prefix_space = ""
+                rest = s
+                if rest.startswith(" "):
+                    prefix_space = " "
+                    rest = rest[1:]
+                name = "tchrome"
+                if rest.startswith(name):
+                    suffix = rest[len(name):]
+                    colored = (
+                        esc("[0m") + esc("[32m") + "tch".encode("ascii") +
+                        esc("[37m") + "ro".encode("ascii") +
+                        esc("[33m") + "me".encode("ascii") +
+                        esc("[0m") + esc("[7m") + suffix.encode("utf-8", errors="replace")
+                    )
+                    return esc("[7m") + prefix_space.encode("ascii") + colored
+                return esc("[7m") + s.encode("utf-8", errors="replace")
+            out += esc("[7m") + before.encode("utf-8", errors="replace")
+            out += _color_brand(brand_plain)
+            out += after.encode("utf-8", errors="replace")
+            out += esc("[0m")
+        else:
+            out += esc("[7m")
+            out += msg.encode("utf-8", errors="replace")
+            out += esc("[0m")
 
     def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
         return apply_retro_mode(img, getattr(self.args, "retro_mode", "none"), getattr(self, "_flicker_phase", 0))
