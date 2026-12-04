@@ -1940,6 +1940,58 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "button": btn_name, "buttons": 0, "clickCount": 1,
             })
 
+    async def _debug_quit(self) -> None:
+        import threading
+        import traceback
+        lines = []
+        now = time.monotonic()
+        lines.append(f"=== tchrome debug quit {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+        lines.append(f"pid={os.getpid()} url={self.url}")
+        lines.append(f"running={self.running} screencast={getattr(self,'_screencast',None)}")
+        lines.append(f"viewport={self.viewport_w}x{self.viewport_h} img={self.img_w}x{self.img_h}")
+        lines.append(f"fps={self._fps_str()} xfer={self._xfer_rate_str()}")
+        lines.append(f"frame_lock_locked={self.frame_lock.locked()}")
+        lines.append(f"last_frame_draw_ago={now - self._last_frame_draw:.3f}s min_frame_interval={self._min_frame_interval:.3f}s")
+        lines.append(f"frame_times={len(self._frame_times)} xfer_samples={len(self._xfer_samples)}")
+        lines.append(f"last_frame_bytes={len(self.last_frame_bytes) if self.last_frame_bytes else 0}")
+        lines.append(f"retro_mode={getattr(self.args,'retro_mode','none')} flicker_phase={getattr(self,'_flicker_phase',0)}")
+        lines.append(f"quality={getattr(self.args,'quality',None)} sixel_colors={getattr(self.args,'sixel_colors',None)} sixel_dither={getattr(self.args,'sixel_dither',None)} sixel_encoder={getattr(self.args,'sixel_encoder',None)}")
+        lines.append(f"bwlimit=n/a")
+        # asyncio tasks
+        try:
+            tasks = list(asyncio.all_tasks())
+            lines.append(f"asyncio_tasks={len(tasks)}")
+            for t in tasks:
+                lines.append(f"  task={t!r} done={t.done()} cancelled={t.cancelled()}")
+                st = t.get_stack(limit=5)
+                for fr in st:
+                    lines.append(f"    at {fr.f_code.co_filename}:{fr.f_lineno} {fr.f_code.co_name}")
+        except Exception as e:
+            lines.append(f"asyncio_tasks_error={e}")
+        # thread stacks
+        try:
+            frames = sys._current_frames()
+            for th in threading.enumerate():
+                lines.append(f"thread name={th.name} ident={th.ident} daemon={th.daemon} alive={th.is_alive()}")
+                fr = frames.get(th.ident)
+                if fr:
+                    for fn, ln, func, text in traceback.extract_stack(fr, limit=10):
+                        lines.append(f"  {fn}:{ln} in {func}: {text}")
+        except Exception as e:
+            lines.append(f"thread_dump_error={e}")
+        msg = "\n".join(lines) + "\n"
+        try:
+            with open("tchrome.log", "a", encoding="utf-8") as f:
+                f.write(msg)
+        except Exception:
+            pass
+        try:
+            sys.stderr.write(msg)
+            sys.stderr.flush()
+        except Exception:
+            pass
+        self.running = False
+
     async def _is_editing_text(self) -> bool:
         if not self.cdp:
             return False
@@ -1971,9 +2023,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
+                return
+            if key == "Q":
+                await self._debug_quit()
                 return
             if key == "d":
                 if self.cdp:
