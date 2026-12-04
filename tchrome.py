@@ -998,7 +998,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     def _xfer_rate_str(self) -> str:
         if not self._xfer_samples:
-            return "0 kB/s"
+            return f"{'0':>5} kB/s"
         now = time.monotonic()
         cutoff = now - 5.0
         while self._xfer_samples and self._xfer_samples[0][0] < cutoff:
@@ -1006,12 +1006,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if len(self._xfer_samples) < 2:
             # single sample - show instantaneous-ish estimate
             total = sum(b for _, b in self._xfer_samples)
-            return f"{total / 1024:.0f} kB/s"
+            return f"{total / 1024:>5.0f} kB/s"
         total = sum(b for _, b in self._xfer_samples)
         elapsed = now - self._xfer_samples[0][0]
         if elapsed <= 0:
-            return "0 kB/s"
-        return f"{total / elapsed / 1024:.0f} kB/s"
+            return f"{'0':>5} kB/s"
+        return f"{total / elapsed / 1024:>5.0f} kB/s"
 
     def _record_frame(self) -> None:
         now = time.monotonic()
@@ -1026,11 +1026,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         while self._frame_times and self._frame_times[0] < cutoff:
             self._frame_times.popleft()
         if len(self._frame_times) < 2:
-            return "0 fps"
+            return f"{'0.0':>5} fps"
         elapsed = now - self._frame_times[0]
         if elapsed <= 0:
-            return "0 fps"
-        return f"{(len(self._frame_times) - 1) / elapsed:.1f} fps"
+            return f"{'0.0':>5} fps"
+        return f"{(len(self._frame_times) - 1) / elapsed:>5.1f} fps"
 
     def _draw_frame(self, sixel: bytes) -> None:
         ts = self.term.size
