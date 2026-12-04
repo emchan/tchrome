@@ -618,6 +618,8 @@ class BrowserApp:
         self._xfer_samples: deque[tuple[float, int]] = deque()
         self._frame_times: deque[float] = deque()
         self._exit_message = ""
+        self._menu: Optional[dict] = None
+        self._history: list[str] = []
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -808,6 +810,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.url = self.args.url
                 else:
                     self.url = url
+                if not self._history or self._history[-1] != self.url:
+                    self._history.append(self.url)
+                    if len(self._history) > 100:
+                        self._history = self._history[-100:]
         elif method == "Runtime.executionContextCreated":
             pass
         elif method == "Page.loadEventFired":
@@ -960,6 +966,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self._record_xfer(len(data))
         self._record_frame()
         self.term.write(data)
+        if self._menu:
+            self._draw_menu()
 
     def _draw_status(self, out: bytearray) -> None:
         ts = self.term.size
@@ -968,14 +976,23 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         extra = f" | {self.status_msg}" if getattr(self, "status_msg", "") else ""
         rate = self._xfer_rate_str()
         fps = self._fps_str()
-        msg = f" tchrome | {url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
+        display_url = url
+        msg = f" tchrome | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         if len(msg) > ts.cols:
             avail = ts.cols - len(msg) + len(url) - 3
             if avail > 10:
-                url2 = url[:avail] + "..."
-                msg = f" tchrome | {url2} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
+                display_url = url[:avail] + "..."
+                msg = f" tchrome | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
         msg = msg[: ts.cols].ljust(ts.cols)
         # record clickable regions (1-based cols)
+        prefix = " tchrome | "
+        uidx = msg.find(prefix)
+        if uidx >= 0:
+            ustart = uidx + len(prefix)
+            uend = ustart + len(display_url)
+            self._status_url_range = (ustart + 1, uend)
+        else:
+            self._status_url_range = None
         idx = msg.find("yt-dlp:")
         self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
         qidx = msg.find("Ctrl-Q quit")
@@ -989,6 +1006,255 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # Write to stderr to avoid corrupting sixel stream
         sys.stderr.write(text + "\n")
         sys.stderr.flush()
+
+    async def _open_nav_menu(self) -> None:
+        self._menu = {"mode": "main", "selected": 0, "items": ["Go to URL...", "Back", "Forward", "History", "Close"], "input": ""}
+        self._draw_menu()
+
+    def _close_menu(self) -> None:
+        self._menu = None
+        if self.last_frame_bytes:
+            self._draw_frame(self.last_frame_bytes)
+        else:
+            out = bytearray()
+            self._draw_status(out)
+            self.term.write(bytes(out))
+
+    def _menu_lines(self) -> list[str]:
+        menu = self._menu
+        if not menu:
+            return []
+        if menu["mode"] == "url":
+            return [f"Go to: {menu.get('input','')}", "Enter=go  Esc=cancel"]
+        if menu["mode"] == "history":
+            items = menu.get("items", [])
+            lines = ["History (Enter=open, Esc=back)"]
+            for i, it in enumerate(items[:8]):
+                prefix = "> " if i == menu.get("selected", 0) else "  "
+                lines.append(f"{prefix}{it}")
+            if not items:
+                lines.append("  (no history)")
+            return lines
+        # main
+        lines = ["Navigation"]
+        for i, it in enumerate(menu.get("items", [])):
+            prefix = "> " if i == menu.get("selected", 0) else "  "
+            lines.append(f"{prefix}{it}")
+        lines.append("Up/Down Enter Esc")
+        return lines
+
+    def _draw_menu(self) -> None:
+        menu = self._menu
+        if not menu:
+            return
+        ts = self.term.size
+        lines = self._menu_lines()
+        width = min(ts.cols, max((len(l) for l in lines), default=20) + 2)
+        height = min(len(lines), max(2, ts.rows - 1))
+        top = max(1, ts.rows - self.status_rows - height)
+        out = bytearray()
+        menu["rect"] = (top, 1, width, height)
+        for i in range(height):
+            row = top + i
+            text = lines[i] if i < len(lines) else ""
+            text = " " + text[: max(0, width - 2)] + " "
+            text = text.ljust(width)[:width]
+            out += esc(f"[{row};1H")
+            out += esc("[0m")
+            out += esc("[7m")
+            out += text.encode("utf-8", errors="replace")
+            out += esc("[0m")
+        self.term.write(bytes(out))
+
+    async def _handle_menu_key(self, key: str) -> None:
+        menu = self._menu
+        if not menu:
+            return
+        mode = menu.get("mode", "main")
+        if key == "\x1b":
+            if mode == "main":
+                self._close_menu()
+            else:
+                menu["mode"] = "main"
+                menu["selected"] = 0
+                menu["items"] = ["Go to URL...", "Back", "Forward", "History", "Close"]
+                self._draw_menu()
+            return
+
+        if mode == "url":
+            if key in ("\r", "\n"):
+                url = menu.get("input", "").strip()
+                self._close_menu()
+                if url:
+                    await self._navigate_to(url)
+                return
+            if key in ("\x7f", "\b"):
+                menu["input"] = menu.get("input", "")[:-1]
+                self._draw_menu()
+                return
+            if len(key) == 1 and 32 <= ord(key) < 127:
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+                return
+            if key.startswith("\x1b"):
+                return
+            # allow basic utf8 paste/char
+            if key and not key.startswith("\x1b"):
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+            return
+
+        if mode == "history":
+            items = menu.get("items", [])
+            if key == "\x1b[A":
+                menu["selected"] = max(0, menu.get("selected", 0) - 1)
+                self._draw_menu()
+                return
+            if key == "\x1b[B":
+                menu["selected"] = min(max(0, len(items) - 1), menu.get("selected", 0) + 1)
+                self._draw_menu()
+                return
+            if key in ("\r", "\n"):
+                if items:
+                    sel = max(0, min(menu.get("selected", 0), len(items) - 1))
+                    url = items[sel]
+                    self._close_menu()
+                    await self._navigate_to(url)
+                return
+            return
+
+        # main menu
+        items = menu.get("items", [])
+        if key == "\x1b[A":
+            menu["selected"] = (menu.get("selected", 0) - 1) % len(items)
+            self._draw_menu()
+            return
+        if key == "\x1b[B":
+            menu["selected"] = (menu.get("selected", 0) + 1) % len(items)
+            self._draw_menu()
+            return
+        if key in ("\r", "\n"):
+            sel = menu.get("selected", 0)
+            choice = items[sel] if 0 <= sel < len(items) else ""
+            if choice == "Go to URL...":
+                menu["mode"] = "url"
+                menu["input"] = self.url
+                self._draw_menu()
+                return
+            if choice == "Back":
+                self._close_menu()
+                await self._nav_back_forward("back")
+                return
+            if choice == "Forward":
+                self._close_menu()
+                await self._nav_back_forward("forward")
+                return
+            if choice == "History":
+                hist = list(reversed(self._history[-20:]))
+                menu["mode"] = "history"
+                menu["items"] = hist
+                menu["selected"] = 0
+                self._draw_menu()
+                return
+            if choice == "Close":
+                self._close_menu()
+                return
+        return
+
+    async def _navigate_to(self, url: str) -> None:
+        url = normalize_url(url)
+        self.args.url = url
+        nav_url = self._prepare_nav_url(url)
+        self._nav_url = nav_url
+        self.url = url
+        try:
+            await self.send("Page.navigate", {"url": nav_url})
+        except Exception as e:
+            self.status_msg = f"nav err: {e}"
+            out = bytearray()
+            self._draw_status(out)
+            self.term.write(bytes(out))
+
+    async def _nav_back_forward(self, direction: str) -> None:
+        if not self.cdp:
+            return
+        try:
+            hist = await self.send("Page.getNavigationHistory")
+            entries = hist.get("entries", [])
+            idx = hist.get("currentIndex", 0)
+            target = idx - 1 if direction == "back" else idx + 1
+            if 0 <= target < len(entries):
+                await self.send("Page.navigateToHistoryEntry", {"entryId": entries[target]["id"]})
+            else:
+                self.status_msg = f"No {direction}"
+                out = bytearray()
+                self._draw_status(out)
+                self.term.write(bytes(out))
+        except Exception as e:
+            self.status_msg = f"{direction} err: {e}"
+            out = bytearray()
+            self._draw_status(out)
+            self.term.write(bytes(out))
+
+    async def _handle_menu_mouse(self, col: int, row: int) -> bool:
+        menu = self._menu
+        if not menu:
+            return False
+        rect = menu.get("rect")
+        if not rect:
+            return False
+        top, left, width, height = rect
+        if not (top <= row < top + height and left <= col < left + width):
+            return False
+        mode = menu.get("mode", "main")
+        idx = row - top
+        lines = self._menu_lines()
+        if mode == "main":
+            # lines: [title, item0, item1, ..., hint]
+            items = menu.get("items", [])
+            item_idx = idx - 1
+            if 0 <= item_idx < len(items):
+                menu["selected"] = item_idx
+                choice = items[item_idx]
+                if choice == "Go to URL...":
+                    menu["mode"] = "url"
+                    menu["input"] = self.url
+                    self._draw_menu()
+                elif choice == "Back":
+                    self._close_menu()
+                    await self._nav_back_forward("back")
+                elif choice == "Forward":
+                    self._close_menu()
+                    await self._nav_back_forward("forward")
+                elif choice == "History":
+                    hist = list(reversed(self._history[-20:]))
+                    menu["mode"] = "history"
+                    menu["items"] = hist
+                    menu["selected"] = 0
+                    self._draw_menu()
+                elif choice == "Close":
+                    self._close_menu()
+                else:
+                    self._draw_menu()
+            else:
+                self._draw_menu()
+            return True
+        if mode == "history":
+            # lines: [title, items...]
+            items = menu.get("items", [])
+            item_idx = idx - 1
+            if 0 <= item_idx < len(items):
+                menu["selected"] = item_idx
+                url = items[item_idx]
+                self._close_menu()
+                await self._navigate_to(url)
+            else:
+                self._draw_menu()
+            return True
+        if mode == "url":
+            self._draw_menu()
+            return True
+        return True
 
     async def detect_videos(self) -> list[str]:
         """Detect video URLs on the current page that yt-dlp may be able to download."""
@@ -1096,16 +1362,35 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 and not m.get("wheel")
             ):
                 col = m.get("col", 0)
+                if self._menu:
+                    handled = await self._handle_menu_mouse(col, m.get("row", 0))
+                    if not handled:
+                        self._close_menu()
+                    return
                 qr = getattr(self, "_status_quit_range", None)
                 if qr and qr[0] <= col <= qr[1]:
                     tlog("quit via status bar click")
                     self.running = False
                     return
+                ur = getattr(self, "_status_url_range", None)
+                if ur and ur[0] <= col <= ur[1]:
+                    await self._open_nav_menu()
+                    return
                 yr = getattr(self, "_status_yt_range", None)
                 if yr and yr[0] <= col <= yr[1] and self.video_urls:
                     await self.download_video()
+            if self._menu and m.get("pressed") and not m.get("motion") and not m.get("wheel"):
+                handled = await self._handle_menu_mouse(m.get("col", 0), m.get("row", 0))
+                if not handled:
+                    self._close_menu()
             return
         x, y = pos
+        if self._menu:
+            if m.get("pressed") and not m.get("motion") and not m.get("wheel"):
+                handled = await self._handle_menu_mouse(m.get("col", 0), m.get("row", 0))
+                if not handled:
+                    self._close_menu()
+            return
         btn_name = {0: "left", 1: "middle", 2: "right"}.get(m["btn"], "none")
         if m["wheel"]:
             delta = -120 if m["btn"] == 0 else 120
@@ -1145,6 +1430,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if key == "\x11":  # Ctrl-Q
             tlog("quit via Ctrl-Q")
             self.running = False
+            return
+        if self._menu:
+            await self._handle_menu_key(key)
             return
         if not self.cdp:
             return
