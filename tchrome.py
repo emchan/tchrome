@@ -1067,12 +1067,18 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "amber_flicker": " tchrome[AF]",
         }
         brand = brand_map.get(mode, " tchrome")
-        msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
-        if len(msg) > ts.cols:
-            avail = ts.cols - len(msg) + len(url) - 3
+        right = "Ctrl-Q quit "
+        left = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate}{extra} "
+        if len(left) + len(right) > ts.cols:
+            avail = ts.cols - (len(left) - len(display_url) + 3) - len(right)
             if avail > 10:
                 display_url = url[:avail] + "..."
-                msg = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit{extra} "
+                left = f"{brand} | {display_url} | {self.viewport_w}x{self.viewport_h} | {fps} | {rate}{extra} "
+        space = ts.cols - len(left) - len(right)
+        if space >= 0:
+            msg = left + (" " * space) + right
+        else:
+            msg = (left + right)[: ts.cols]
         msg = msg[: ts.cols].ljust(ts.cols)
         # record clickable regions (1-based cols)
         bidx = msg.find(brand)
