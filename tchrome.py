@@ -24,6 +24,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -755,6 +756,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self.cdp.on_event(self._on_cdp_event)
         await self.send("Page.enable")
         await self.send("Runtime.enable")
+        try:
+            await self.send("Network.enable")
+        except Exception:
+            pass
         await self.send("Page.bringToFront")
         self.compute_layout()
         await self.send("Emulation.setDeviceMetricsOverride", {
@@ -1750,6 +1755,38 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 pass
             await asyncio.sleep(5)
 
+    async def _export_cookies_file(self, urls: list[str]) -> Optional[str]:
+        if not self.cdp:
+            return None
+        try:
+            r = await self.send("Network.getCookies", {"urls": [u for u in urls if u]})
+            cookies = r.get("cookies", [])
+            if not cookies:
+                return None
+            fd, path = tempfile.mkstemp(prefix="tchrome-cookies-", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                for c in cookies:
+                    domain = c.get("domain", "")
+                    if not domain:
+                        continue
+                    flag = "TRUE" if domain.startswith(".") else "FALSE"
+                    cpath = c.get("path", "/") or "/"
+                    secure = "TRUE" if c.get("secure") else "FALSE"
+                    expires = c.get("expires")
+                    try:
+                        exp = str(int(expires)) if expires else "0"
+                    except Exception:
+                        exp = "0"
+                    name = c.get("name", "")
+                    value = c.get("value", "")
+                    if not name:
+                        continue
+                    f.write(f"{domain}\t{flag}\t{cpath}\t{secure}\t{exp}\t{name}\t{value}\n")
+            return path
+        except Exception:
+            return None
+
     async def download_video(self, url: Optional[str] = None) -> None:
         """Download the video closest to 720p with yt-dlp into ./downloads."""
         if self._download_task and not self._download_task.done():
@@ -1766,7 +1803,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         os.makedirs("downloads", exist_ok=True)
         tlog(f"download requested: explicit={url} candidates={len(self.video_urls)} page={self.url}")
 
-        async def _pick_closest_720(candidates: list[str]) -> str:
+        async def _pick_closest_720(candidates: list[str], cookies_path: Optional[str] = None) -> str:
             # Probe candidate resolutions in parallel and pick closest to 720p.
             probe = candidates[:10]
             total = len(probe)
@@ -1777,12 +1814,17 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 nonlocal done
                 async with sem:
                     try:
-                        proc = await asyncio.create_subprocess_exec(
-                            ytdlp, "--no-playlist", "--no-warnings",
+                        cmd = [ytdlp, "--no-playlist", "--no-warnings"]
+                        if cookies_path:
+                            cmd += ["--cookies", cookies_path]
+                        cmd += [
                             "-S", "res:720",
                             "-f", "bestvideo*+bestaudio/best",
                             "--print", "%(height)s",
                             cand,
+                        ]
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.DEVNULL,
                         )
@@ -1816,10 +1858,17 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self.status_msg = "yt-dlp: no video URL found"
                 self._refresh_status()
                 return
+            cookies_path = await self._export_cookies_file([*candidates, page_url, self.url])
+            def _cleanup_cookies():
+                if cookies_path:
+                    try:
+                        os.unlink(cookies_path)
+                    except Exception:
+                        pass
             self.status_msg = "yt-dlp: selecting 720p..."
             self._refresh_status()
-            target = await _pick_closest_720(candidates) if len(candidates) > 1 else candidates[0]
-            tlog(f"download target selected: {target}")
+            target = await _pick_closest_720(candidates, cookies_path) if len(candidates) > 1 else candidates[0]
+            tlog(f"download target selected: {target} cookies={'yes' if cookies_path else 'no'}")
 
             attempt = 0
             while self.running:
@@ -1827,17 +1876,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.status_msg = "yt-dlp: cancelled (page navigated)"
                     self._refresh_status()
                     tlog(f"download cancelled before attempt: page navigated {page_url} -> {self.url}")
+                    _cleanup_cookies()
                     return
                 attempt += 1
                 self.status_msg = f"yt-dlp: starting... (attempt {attempt})"
                 self._refresh_status()
                 tlog(f"download attempt {attempt} target={target}")
                 try:
+                    cookie_args = ["--cookies", cookies_path] if cookies_path else []
                     cmds = [
-                        [ytdlp, "-S", "res:720", "-f", "bestvideo*+bestaudio/best",
+                        [ytdlp, *cookie_args, "-S", "res:720", "-f", "bestvideo*+bestaudio/best",
                          "-o", "downloads/%(title)s [%(id)s].%(ext)s",
                          "--newline", "--no-playlist", "--continue", target],
-                        [ytdlp, "-f", "bestvideo*+bestaudio/best/bv*+ba/b",
+                        [ytdlp, *cookie_args, "-f", "bestvideo*+bestaudio/best/bv*+ba/b",
                          "-o", "downloads/%(title)s [%(id)s].%(ext)s",
                          "--newline", "--no-playlist", "--continue", target],
                     ]
@@ -1867,6 +1918,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                                 self.status_msg = "yt-dlp: cancelled (page navigated)"
                                 self._refresh_status()
                                 tlog(f"download cancelled (page navigated) attempt {attempt} target={target}")
+                                _cleanup_cookies()
                                 return
                             line = await proc.stdout.readline()
                             if not line:
@@ -1901,6 +1953,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                             self.status_msg = "yt-dlp: done"
                             self._refresh_status()
                             tlog(f"download success attempt {attempt} target={target}")
+                            _cleanup_cookies()
                             return
                         err = f"failed ({rc})"
                         tlog(f"download failed attempt {attempt} rc={rc} target={target}")
@@ -1925,21 +1978,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.status_msg = f"yt-dlp: {err}, gave up after 3 attempts"
                     self._refresh_status()
                     tlog(f"download gave up after 3 attempts target={target} err={err}")
+                    _cleanup_cookies()
                     return
                 for remaining in range(10, 0, -1):
                     if not self.running:
                         self.status_msg = f"yt-dlp: {err}"
                         self._refresh_status()
+                        _cleanup_cookies()
                         return
                     if self.url != page_url:
                         self.status_msg = "yt-dlp: cancelled (page navigated)"
                         self._refresh_status()
+                        _cleanup_cookies()
                         return
                     self.status_msg = f"yt-dlp: {err}, retrying in {remaining}s (attempt {attempt}/3)"
                     self._refresh_status()
                     await asyncio.sleep(1)
             self.status_msg = "yt-dlp: stopped"
             self._refresh_status()
+            _cleanup_cookies()
 
         self._download_task = asyncio.create_task(_run())
 
