@@ -621,6 +621,7 @@ class BrowserApp:
         self._exit_message = ""
         self._menu: Optional[dict] = None
         self._history: list[str] = []
+        self._last_find_query = ""
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -1016,6 +1017,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self._menu = {"mode": "main", "selected": 0, "items": ["Go to URL...", "Back", "Forward", "History", "Close"], "input": ""}
         self._draw_menu()
 
+    async def _open_find_prompt(self) -> None:
+        self._menu = {"mode": "find", "selected": 0, "items": [], "input": ""}
+        self._draw_menu()
+
     def _close_menu(self) -> None:
         self._menu = None
         if self.last_frame_bytes:
@@ -1031,6 +1036,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return []
         if menu["mode"] == "url":
             return [f"Go to: {menu.get('input','')}", "Enter=go  Esc=cancel"]
+        if menu["mode"] == "find":
+            return [f"Find: {menu.get('input','')}", "Enter=find  Esc=cancel"]
         if menu["mode"] == "history":
             items = menu.get("items", [])
             lines = ["History (Enter=open, Esc=back)"]
@@ -1078,7 +1085,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         mode = menu.get("mode", "main")
         if key == "\x1b":
-            if mode == "main":
+            if mode in ("main", "find"):
                 self._close_menu()
             else:
                 menu["mode"] = "main"
@@ -1105,6 +1112,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if key.startswith("\x1b"):
                 return
             # allow basic utf8 paste/char
+            if key and not key.startswith("\x1b"):
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+            return
+
+        if mode == "find":
+            if key in ("\r", "\n"):
+                query = menu.get("input", "")
+                self._close_menu()
+                if query:
+                    await self._find_in_page(query)
+                return
+            if key in ("\x7f", "\b"):
+                menu["input"] = menu.get("input", "")[:-1]
+                self._draw_menu()
+                return
+            if len(key) == 1 and 32 <= ord(key) < 127:
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+                return
+            if key.startswith("\x1b"):
+                return
             if key and not key.startswith("\x1b"):
                 menu["input"] = menu.get("input", "") + key
                 self._draw_menu()
@@ -1296,7 +1325,38 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if mode == "url":
             self._draw_menu()
             return True
+        if mode == "find":
+            self._draw_menu()
+            return True
         return True
+
+    async def _find_in_page(self, query: str) -> None:
+        if not self.cdp:
+            return
+        self._last_find_query = query
+        js = """
+(q) => {
+  try {
+    const found = window.find(q, false, false, true, false, false, false);
+    return !!found;
+  } catch (e) {
+    return false;
+  }
+}
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {
+                "expression": f"({js})({json.dumps(query)})",
+                "returnByValue": True,
+            })
+            found = bool(r.get("result", {}).get("value"))
+            self.status_msg = f"find: '{query}'" + ("" if found else " (not found)")
+        except Exception as e:
+            self.status_msg = f"find err: {e}"
+        if self.status_rows > 0:
+            out = bytearray()
+            self._draw_status(out)
+            self.term.write(bytes(out))
 
     async def detect_videos(self) -> list[str]:
         """Detect video URLs on the current page that yt-dlp may be able to download."""
@@ -1498,6 +1558,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if key in ("\x7f", "\b"):
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
+                return
+        if key in ("q", "/", "d", "n") and not await self._is_editing_text():
+            if key == "q":
+                self.running = False
+                return
+            if key == "d":
+                if self.cdp:
+                    await self.download_video()
+                return
+            if key == "/":
+                if self.cdp:
+                    await self._open_find_prompt()
+                return
+            if key == "n":
+                if self.cdp and self._last_find_query:
+                    await self._find_in_page(self._last_find_query)
+                elif not self._last_find_query:
+                    self.status_msg = "find: no previous search"
+                    self._refresh_status()
                 return
         if not self.cdp:
             return
