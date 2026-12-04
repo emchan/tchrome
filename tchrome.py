@@ -34,7 +34,11 @@ from typing import Optional
 
 
 def tlog(msg: str) -> None:
-    pass
+    try:
+        with open("tchrome.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 
 from PIL import Image, ImageChops
 import websockets
@@ -524,7 +528,7 @@ class CDP:
     def on_event(self, cb) -> None:
         self._listeners.append(cb)
 
-    async def send(self, method: str, params: Optional[dict] = None) -> dict:
+    async def send(self, method: str, params: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
         assert self.ws
         self._id += 1
         msg_id = self._id
@@ -534,7 +538,15 @@ class CDP:
         if params is not None:
             payload["params"] = params
         await self.ws.send(json.dumps(payload))
-        return await fut
+        if timeout is None:
+            return await fut
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(msg_id, None)
+            if not fut.done():
+                fut.cancel()
+            raise
 
 
 # --- Chromium launcher -------------------------------------------------------
@@ -810,8 +822,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self.session_id = None
         tlog(f"cdp connected: {page_ws_url}")
 
-        async def send(method, params=None):
-            return await self.cdp.send(method, params)
+        async def send(method, params=None, timeout=None):
+            return await self.cdp.send(method, params, timeout=timeout)
         self.send = send
 
         self.cdp.on_event(self._on_cdp_event)
@@ -962,10 +974,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 r = await self.send("Page.captureScreenshot", {
                     "format": "jpeg",
                     "quality": self.args.quality,
-                })
+                }, timeout=10)
                 data = r.get("data")
                 if data:
-                    await self._handle_frame(data)
+                    await asyncio.wait_for(self._handle_frame(data), timeout=20)
+            except asyncio.TimeoutError:
+                tlog("screenshot/frame timeout")
+                sys.stderr.write("screenshot/frame timeout\n")
+                sys.stderr.flush()
+                await asyncio.sleep(0.5)
             except Exception as e:
                 sys.stderr.write(f"screenshot err: {e}\n")
                 sys.stderr.flush()
