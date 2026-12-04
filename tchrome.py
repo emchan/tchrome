@@ -1072,7 +1072,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "mono": " tchrome[BW]",
         }
         brand = brand_map.get(mode, " tchrome")
-        right = f"{self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit "
+        right = f"{self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Quit (q) "
         tab_parts = []
         for i, t in enumerate(self.tabs[:4]):
             label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
@@ -1081,7 +1081,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if len(label) > 10:
                 label = label[:9] + "…"
             mark = "*" if i == self.active_tab else ""
-            tab_parts.append(f"[{i+1}:{label}{mark}]")
+            tab_parts.append(f"[{i+1}:{label}{mark} X]")
         tabs_str = "".join(tab_parts) if tab_parts else ""
         left = f"{brand} | {tabs_str} | {display_url}{extra} " if tabs_str else f"{brand} | {display_url}{extra} "
         if len(left) + len(right) > ts.cols:
@@ -1108,9 +1108,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._status_url_range = None
         idx = msg.find("yt-dlp:")
         self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
-        qidx = msg.find("Ctrl-Q quit")
-        self._status_quit_range = (qidx + 1, qidx + len("Ctrl-Q quit")) if qidx >= 0 else None
+        quit_label = "Quit (q)"
+        qidx = msg.find(quit_label)
+        self._status_quit_range = (qidx + 1, qidx + len(quit_label)) if qidx >= 0 else None
         self._status_tab_ranges = []
+        self._status_tab_close_ranges = []
         if tabs_str:
             search_from = 0
             for i, t in enumerate(self.tabs[:4]):
@@ -1121,10 +1123,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 if len(label) > 10:
                     label = label[:9] + "…"
                 mark = "*" if i == self.active_tab else ""
-                part = f"[{i+1}:{label}{mark}]"
+                part = f"[{i+1}:{label}{mark} X]"
                 idxp = msg.find(part, search_from)
                 if idxp >= 0:
                     self._status_tab_ranges.append((idxp + 1, idxp + len(part), i))
+                    # 'X' is 2 chars before end (space + X + ])
+                    x_col = idxp + len(part) - 1  # 1-based col of 'X'
+                    self._status_tab_close_ranges.append((x_col, x_col, i))
                     search_from = idxp + len(part)
         out += esc(f"[{status_row};1H")
         # build colored spans (0-based indexes)
@@ -1133,6 +1138,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             spans.append((bidx, bidx + len(brand), "brand", None))
         for start1, end1, tidx in getattr(self, "_status_tab_ranges", []):
             spans.append((start1 - 1, end1, "tab", tidx))
+        if extra:
+            eidx = msg.find(extra)
+            if eidx >= 0:
+                spans.append((eidx, eidx + len(extra), "status", None))
         spans.sort()
 
         def _emit_brand(s: str) -> bytes:
@@ -1154,9 +1163,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return s.encode("utf-8", errors="replace")
 
         def _emit_tab(s: str, tab_index: int) -> bytes:
+            def _with_bold_x(text: str, color: Optional[str]) -> bytes:
+                # bold the trailing ' X' before ']'
+                if text.endswith(" X]"):
+                    prefix = text[:-2]
+                    xch = "X"
+                    suffix = "]"
+                    if color:
+                        return (esc("[0m") + esc(f"[{color}m") + prefix.encode("utf-8", errors="replace") +
+                                b" " + esc("[1m") + xch.encode("ascii") + esc("[22m") + suffix.encode("utf-8", errors="replace") +
+                                esc("[0m") + esc("[7m"))
+                    return (esc("[7m") + prefix.encode("utf-8", errors="replace") +
+                            b" " + esc("[1m") + xch.encode("ascii") + esc("[22m") + suffix.encode("utf-8", errors="replace") +
+                            esc("[0m") + esc("[7m"))
+                if color:
+                    return esc("[0m") + esc(f"[{color}m") + text.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
+                return text.encode("utf-8", errors="replace")
             if tab_index == self.active_tab:
-                return esc("[0m") + esc("[32m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
-            return s.encode("utf-8", errors="replace")
+                return _with_bold_x(s, "32")
+            return _with_bold_x(s, None)
+
+        def _emit_status(s: str) -> bytes:
+            return esc("[0m") + esc("[31m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
 
         out += esc("[7m")
         pos = 0
@@ -1170,6 +1198,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 out += _emit_brand(chunk)
             elif kind == "tab":
                 out += _emit_tab(chunk, tidx)
+            elif kind == "status":
+                out += _emit_status(chunk)
             else:
                 out += chunk.encode("utf-8", errors="replace")
             pos = end
@@ -1211,7 +1241,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Cycle Color Mode (c)", "Close"]
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1420,6 +1450,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._cycle_retro_mode()
                 self._draw_menu()
                 return
+            if choice == "Quit (q/Q)":
+                self.running = False
+                return
             if choice == "Close":
                 self._close_menu()
                 return
@@ -1469,7 +1502,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     async def _new_tab(self, url: Optional[str] = None) -> None:
         self._ensure_tabs()
         if len(self.tabs) >= 4:
-            self.status_msg = "tabs: max 4"
+            self.status_msg = "max 4 tabs reached; close an existing tab to open a new one"
             self._refresh_status()
             return
         await self._save_scroll_position()
@@ -1822,6 +1855,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 elif choice == "Cycle Color Mode (c)":
                     self._cycle_retro_mode()
                     self._draw_menu()
+                elif choice == "Quit (q/Q)":
+                    self.running = False
                 elif choice == "Close":
                     self._close_menu()
                 else:
@@ -2102,6 +2137,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 if br and br[0] <= col <= br[1]:
                     await self._open_nav_menu()
                     return
+                for start, end, idx in getattr(self, "_status_tab_close_ranges", []):
+                    if start <= col <= end:
+                        await self._close_tab(idx)
+                        return
                 for start, end, idx in getattr(self, "_status_tab_ranges", []):
                     if start <= col <= end:
                         await self._switch_tab(idx)
