@@ -1942,10 +1942,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 })()
 """
         try:
-            r = await self.send("Runtime.evaluate", {"expression": js_sig, "returnByValue": True})
-            sig = str(r.get("result", {}).get("value") or "")
-            if old_sig and sig != old_sig:
-                return
+            # best-effort restore even if page content changed slightly (e.g. restart)
             await self.send("Runtime.evaluate", {"expression": f"window.scrollTo({{top:{int(y)},left:{int(x)},behavior:'instant'}})"})
         except Exception:
             pass
