@@ -416,6 +416,59 @@ def encode_sixel(rgb_bytes: bytes, width: int, height: int, colors: int = 256, d
     return _encode_sixel_img2sixel(buf.getvalue(), colors, dither)
 
 
+def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0) -> Image.Image:
+    if mode == "none":
+        return img
+    gray = img.convert("L")
+    if mode in ("green", "green_flicker"):
+        img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
+    elif mode in ("amber", "amber_flicker"):
+        amber_g = gray.point(lambda p: int(p * 176 / 255))
+        img = Image.merge("RGB", (gray, amber_g, Image.new("L", img.size, 0)))
+    else:
+        return img
+    if mode in ("green_flicker", "amber_flicker"):
+        w, h = img.size
+        dark = 60
+        scan = Image.new("L", (1, h))
+        scan.putdata([255 if ((y + phase) % 2) == 0 else dark for y in range(h)])
+        scan = scan.resize((w, h), Image.NEAREST)
+        mask = Image.merge("RGB", (scan, scan, scan))
+        img = ImageChops.multiply(img, mask)
+    return img
+
+
+def process_frame_cpu(raw: bytes, img_w: int, img_h: int, retro_mode: str, flicker_phase: int,
+                      skip_unchanged: bool, last_hash: Optional[bytes],
+                      sixel_colors: int, sixel_dither: str, sixel_encoder: str):
+    img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
+    if img.size != (img_w, img_h):
+        scale = min(img_w / img.size[0], img_h / img.size[1])
+        new_w = max(1, int(img.size[0] * scale))
+        new_h = max(1, int(img.size[1] * scale))
+        resized = img.resize((new_w, new_h), Image.LANCZOS)
+        off_x = (img_w - new_w) // 2
+        off_y = (img_h - new_h) // 2
+        canvas = Image.new("RGB", (img_w, img_h), (0, 0, 0))
+        canvas.paste(resized, (off_x, off_y))
+        img = canvas
+        content_rect = (off_x, off_y, new_w, new_h)
+    else:
+        content_rect = (0, 0, img_w, img_h)
+    last_img = img
+    img = apply_retro_mode(img, retro_mode, flicker_phase)
+    frame_hash = None
+    if skip_unchanged:
+        frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
+        if frame_hash == last_hash:
+            return None
+    sixel = encode_sixel(
+        img.tobytes(), img.size[0], img.size[1],
+        colors=sixel_colors, dither=sixel_dither, method=sixel_encoder,
+    )
+    return sixel, frame_hash, last_img, content_rect
+
+
 # --- CDP client --------------------------------------------------------------
 
 class CDP:
@@ -834,7 +887,6 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         async with self.frame_lock:
             try:
                 raw = base64.b64decode(b64)
-                img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
                 old_layout = (self.img_w, self.img_h)
                 self.term.refresh_size()
                 self.compute_layout()
@@ -868,35 +920,27 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                                     pass
                         except Exception:
                             pass
-                if img.size != (self.img_w, self.img_h):
-                    scale = min(self.img_w / img.size[0], self.img_h / img.size[1])
-                    new_w = max(1, int(img.size[0] * scale))
-                    new_h = max(1, int(img.size[1] * scale))
-                    resized = img.resize((new_w, new_h), Image.LANCZOS)
-                    off_x = (self.img_w - new_w) // 2
-                    off_y = (self.img_h - new_h) // 2
-                    canvas = Image.new("RGB", (self.img_w, self.img_h), (0, 0, 0))
-                    canvas.paste(resized, (off_x, off_y))
-                    img = canvas
-                    self._content_rect = (off_x, off_y, new_w, new_h)
-                else:
-                    self._content_rect = (0, 0, self.img_w, self.img_h)
-                self._last_img = img
                 self._flicker_phase = (getattr(self, "_flicker_phase", 0) + 1) % 1000000
-                img = self._apply_retro_mode(img)
-                if self.args.skip_unchanged:
-                    frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
-                    if frame_hash == self._last_frame_hash:
-                        return
-                    self._last_frame_hash = frame_hash
-                sixel = encode_sixel(
-                    img.tobytes(),
-                    img.size[0],
-                    img.size[1],
-                    colors=self.args.sixel_colors,
-                    dither=self.args.sixel_dither,
-                    method=self.args.sixel_encoder,
+                result = await asyncio.to_thread(
+                    process_frame_cpu,
+                    raw,
+                    self.img_w,
+                    self.img_h,
+                    getattr(self.args, "retro_mode", "none"),
+                    self._flicker_phase,
+                    bool(self.args.skip_unchanged),
+                    self._last_frame_hash,
+                    self.args.sixel_colors,
+                    self.args.sixel_dither,
+                    self.args.sixel_encoder,
                 )
+                if result is None:
+                    return
+                sixel, frame_hash, last_img, content_rect = result
+                self._last_img = last_img
+                self._content_rect = content_rect
+                if frame_hash is not None:
+                    self._last_frame_hash = frame_hash
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
             except Exception as e:
@@ -1025,27 +1069,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         out += esc("[0m")
 
     def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
-        mode = getattr(self.args, "retro_mode", "none")
-        if mode == "none":
-            return img
-        gray = img.convert("L")
-        if mode in ("green", "green_flicker"):
-            img = Image.merge("RGB", (Image.new("L", img.size, 0), gray, Image.new("L", img.size, 0)))
-        elif mode in ("amber", "amber_flicker"):
-            amber_g = gray.point(lambda p: int(p * 176 / 255))
-            img = Image.merge("RGB", (gray, amber_g, Image.new("L", img.size, 0)))
-        else:
-            return img
-        if mode in ("green_flicker", "amber_flicker"):
-            w, h = img.size
-            phase = getattr(self, "_flicker_phase", 0)
-            dark = 60
-            scan = Image.new("L", (1, h))
-            scan.putdata([255 if ((y + phase) % 2) == 0 else dark for y in range(h)])
-            scan = scan.resize((w, h), Image.NEAREST)
-            mask = Image.merge("RGB", (scan, scan, scan))
-            img = ImageChops.multiply(img, mask)
-        return img
+        return apply_retro_mode(img, getattr(self.args, "retro_mode", "none"), getattr(self, "_flicker_phase", 0))
 
     def _log_status(self, text: str) -> None:
         # Write to stderr to avoid corrupting sixel stream
