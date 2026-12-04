@@ -1358,6 +1358,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._draw_status(out)
             self.term.write(bytes(out))
 
+    async def _scroll(self, action: str) -> None:
+        if not self.cdp:
+            return
+        js_map = {
+            "down": "window.scrollBy({top: 60, left: 0, behavior: 'instant'})",
+            "up": "window.scrollBy({top: -60, left: 0, behavior: 'instant'})",
+            "pagedown": "window.scrollBy({top: window.innerHeight, left: 0, behavior: 'instant'})",
+            "pageup": "window.scrollBy({top: -window.innerHeight, left: 0, behavior: 'instant'})",
+            "top": "window.scrollTo({top: 0, left: 0, behavior: 'instant'})",
+            "bottom": "window.scrollTo({top: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight), left: 0, behavior: 'instant'})",
+        }
+        expr = js_map.get(action)
+        if not expr:
+            return
+        try:
+            await self.send("Runtime.evaluate", {"expression": expr})
+        except Exception:
+            pass
+
     async def detect_videos(self) -> list[str]:
         """Detect video URLs on the current page that yt-dlp may be able to download."""
         if not self.cdp:
@@ -1559,7 +1578,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -1577,6 +1596,24 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 elif not self._last_find_query:
                     self.status_msg = "find: no previous search"
                     self._refresh_status()
+                return
+            if key == "j":
+                await self._scroll("down")
+                return
+            if key == "k":
+                await self._scroll("up")
+                return
+            if key == "b":
+                await self._scroll("pageup")
+                return
+            if key == " ":
+                await self._scroll("pagedown")
+                return
+            if key == "g":
+                await self._scroll("top")
+                return
+            if key == "G":
+                await self._scroll("bottom")
                 return
         if not self.cdp:
             return
