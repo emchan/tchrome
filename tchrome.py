@@ -876,6 +876,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._history.append(self.url)
                     if len(self._history) > 100:
                         self._history = self._history[-100:]
+                self._save_state()
         elif method == "Runtime.executionContextCreated":
             pass
         elif method == "Page.loadEventFired":
@@ -1294,6 +1295,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         nav_url = self._prepare_nav_url(url)
         self._nav_url = nav_url
         self.url = url
+        self._save_state()
         try:
             await self.send("Page.navigate", {"url": nav_url})
         except Exception as e:
@@ -1715,10 +1717,23 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         except Exception:
             pass
 
+    def _state_path(self) -> str:
+        base = getattr(self, "_profile_dir", os.path.abspath("chrome-profile"))
+        return os.path.join(base, "tchrome-state.json")
+
+    def _save_state(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self._state_path()), exist_ok=True)
+            with open(self._state_path(), "w", encoding="utf-8") as f:
+                json.dump({"last_url": self.url}, f)
+        except Exception:
+            pass
+
     async def _scroll_save_loop(self) -> None:
         while self.running:
             try:
                 await self._save_scroll_position()
+                self._save_state()
             except Exception:
                 pass
             await asyncio.sleep(2)
@@ -1950,7 +1965,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -1977,6 +1992,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
             if key == "a":
                 await self._add_bookmark()
+                return
+            if key == "[":
+                await self._nav_back_forward("back")
+                return
+            if key == "]":
+                await self._nav_back_forward("forward")
                 return
             if key == "n":
                 if self.cdp and self._last_find_query:
@@ -2617,6 +2638,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         self.chrome_proc.kill()
             except Exception:
                 pass
+            try:
+                self._save_state()
+            except Exception:
+                pass
             self.term.leave()
             if self._exit_message:
                 sys.stderr.write(self._exit_message)
@@ -2661,7 +2686,7 @@ def normalize_url(arg: str) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Text-based Chromium browser using sixel graphics")
-    ap.add_argument("url", nargs="?", default="https://wikipedia.org", help="URL or local file path to open (default: https://wikipedia.org)")
+    ap.add_argument("url", nargs="?", default=None, help="URL or local file path to open (default: last visited page, or https://wikipedia.org)")
     ap.add_argument("--chrome", help="Path to Chromium/Chrome binary")
     ap.add_argument("--quality", type=int, default=70, help="JPEG screencast quality (1-100)")
     ap.add_argument("--cell-size", type=parse_cell_size, default=None, help="Override terminal cell size in pixels, e.g. 10,20")
@@ -2686,7 +2711,17 @@ def main() -> None:
         args.retro_mode = "green"
     else:
         args.retro_mode = "none"
-    args.url = normalize_url(args.url)
+    if args.url is None:
+        state_path = os.path.join(os.path.abspath("chrome-profile"), "tchrome-state.json")
+        last_url = ""
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                last_url = str(json.load(f).get("last_url") or "")
+        except Exception:
+            last_url = ""
+        args.url = normalize_url(last_url if last_url else "https://wikipedia.org")
+    else:
+        args.url = normalize_url(args.url)
 
     app = BrowserApp(args)
     try:
