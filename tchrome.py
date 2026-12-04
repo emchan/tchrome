@@ -1884,12 +1884,22 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 tlog(f"download attempt {attempt} target={target}")
                 try:
                     cookie_args = ["--cookies", cookies_path] if cookies_path else []
+                    page_title = ""
+                    try:
+                        r = await self.send("Runtime.evaluate", {"expression": "document.title || ''", "returnByValue": True})
+                        page_title = str(r.get("result", {}).get("value") or "").strip()
+                    except Exception:
+                        page_title = ""
+                    safe_title = re.sub(r'[\\/:*?"<>|]+', "_", page_title).strip(" ._")
+                    if len(safe_title) > 180:
+                        safe_title = safe_title[:180].rstrip(" ._")
+                    outtmpl = f"downloads/{safe_title}.%(ext)s" if safe_title else "downloads/%(title)s [%(id)s].%(ext)s"
                     cmds = [
                         [ytdlp, *cookie_args, "-S", "res:720", "-f", "bestvideo*+bestaudio/best",
-                         "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                         "-o", outtmpl,
                          "--newline", "--no-playlist", "--continue", target],
                         [ytdlp, *cookie_args, "-f", "bestvideo*+bestaudio/best/bv*+ba/b",
-                         "-o", "downloads/%(title)s [%(id)s].%(ext)s",
+                         "-o", outtmpl,
                          "--newline", "--no-playlist", "--continue", target],
                     ]
                     err = "failed"
