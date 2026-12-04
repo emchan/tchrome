@@ -694,6 +694,8 @@ class BrowserApp:
         self._history: list[str] = []
         self._last_find_query = ""
         self._scroll_positions: dict[str, tuple[float, float, str]] = {}
+        self.tabs: list[dict] = []
+        self.active_tab: int = 0
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -1068,7 +1070,17 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         }
         brand = brand_map.get(mode, " tchrome")
         right = f"{self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Ctrl-Q quit "
-        left = f"{brand} | {display_url}{extra} "
+        tab_parts = []
+        for i, t in enumerate(self.tabs[:4]):
+            label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
+            label = re.sub(r"^https?://(www\.)?", "", label)
+            label = label.rstrip("/")
+            if len(label) > 10:
+                label = label[:9] + "…"
+            mark = "*" if i == self.active_tab else ""
+            tab_parts.append(f"[{i+1}:{label}{mark}]")
+        tabs_str = "".join(tab_parts) if tab_parts else ""
+        left = f"{brand} | {tabs_str} | {display_url}{extra} " if tabs_str else f"{brand} | {display_url}{extra} "
         if len(left) + len(right) > ts.cols:
             avail = ts.cols - (len(left) - len(display_url) + 3) - len(right)
             if avail > 10:
@@ -1095,6 +1107,22 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
         qidx = msg.find("Ctrl-Q quit")
         self._status_quit_range = (qidx + 1, qidx + len("Ctrl-Q quit")) if qidx >= 0 else None
+        self._status_tab_ranges = []
+        if tabs_str:
+            search_from = 0
+            for i, t in enumerate(self.tabs[:4]):
+                # find this tab's rendered part
+                # rebuild part label same way
+                label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
+                label = re.sub(r"^https?://(www\.)?", "", label).rstrip("/")
+                if len(label) > 10:
+                    label = label[:9] + "…"
+                mark = "*" if i == self.active_tab else ""
+                part = f"[{i+1}:{label}{mark}]"
+                idxp = msg.find(part, search_from)
+                if idxp >= 0:
+                    self._status_tab_ranges.append((idxp + 1, idxp + len(part), i))
+                    search_from = idxp + len(part)
         out += esc(f"[{status_row};1H")
         if bidx >= 0:
             before = msg[:bidx]
@@ -1348,13 +1376,106 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
         return
 
-    async def _navigate_to(self, url: str) -> None:
+    def _ensure_tabs(self) -> None:
+        if not self.tabs:
+            self.tabs = [{"url": self.url, "title": self.title or self.url}]
+            self.active_tab = 0
+        self.active_tab = max(0, min(self.active_tab, len(self.tabs) - 1))
+
+    def _save_active_tab_state(self) -> None:
+        self._ensure_tabs()
+        tab = self.tabs[self.active_tab]
+        tab["url"] = self.url
+        tab["title"] = self.title or self.url
+        tab["last_frame_bytes"] = self.last_frame_bytes
+        sp = self._scroll_positions.get(self.url)
+        if sp:
+            tab["scroll"] = {"x": sp[0], "y": sp[1], "sig": sp[2]}
+
+    async def _switch_tab(self, index: int) -> None:
+        self._ensure_tabs()
+        if index < 0 or index >= len(self.tabs) or index == self.active_tab:
+            return
+        await self._save_scroll_position()
+        self._save_active_tab_state()
+        self.active_tab = index
+        tab = self.tabs[self.active_tab]
+        # preload saved scroll for restore on load
+        sc = tab.get("scroll")
+        if isinstance(sc, dict) and tab.get("url"):
+            try:
+                self._scroll_positions[tab["url"]] = (float(sc.get("x", 0)), float(sc.get("y", 0)), str(sc.get("sig", "")))
+            except Exception:
+                pass
+        # show cached frame immediately if any
+        if tab.get("last_frame_bytes"):
+            self.last_frame_bytes = tab["last_frame_bytes"]
+            self._last_frame_hash = None
+            try:
+                self._draw_frame(self.last_frame_bytes)
+            except Exception:
+                pass
+        await self._navigate_to(tab.get("url") or "about:blank", record_tab=False)
+
+    async def _new_tab(self, url: Optional[str] = None) -> None:
+        self._ensure_tabs()
+        if len(self.tabs) >= 4:
+            self.status_msg = "tabs: max 4"
+            self._refresh_status()
+            return
+        await self._save_scroll_position()
+        self._save_active_tab_state()
+        url = normalize_url(url or "https://wikipedia.org")
+        self.tabs.append({"url": url, "title": url})
+        self.active_tab = len(self.tabs) - 1
+        await self._navigate_to(url, record_tab=False)
+
+    async def _close_tab(self, index: Optional[int] = None) -> None:
+        self._ensure_tabs()
+        if index is None:
+            index = self.active_tab
+        if index < 0 or index >= len(self.tabs):
+            return
+        if len(self.tabs) == 1:
+            # keep one tab, just go home
+            self.tabs[0] = {"url": "https://wikipedia.org", "title": "https://wikipedia.org"}
+            self.active_tab = 0
+            await self._navigate_to(self.tabs[0]["url"], record_tab=False)
+            return
+        was_active = index == self.active_tab
+        del self.tabs[index]
+        if self.active_tab > index:
+            self.active_tab -= 1
+        if self.active_tab >= len(self.tabs):
+            self.active_tab = len(self.tabs) - 1
+        if was_active:
+            tab = self.tabs[self.active_tab]
+            sc = tab.get("scroll")
+            if isinstance(sc, dict) and tab.get("url"):
+                try:
+                    self._scroll_positions[tab["url"]] = (float(sc.get("x", 0)), float(sc.get("y", 0)), str(sc.get("sig", "")))
+                except Exception:
+                    pass
+            if tab.get("last_frame_bytes"):
+                self.last_frame_bytes = tab["last_frame_bytes"]
+                self._last_frame_hash = None
+                try:
+                    self._draw_frame(self.last_frame_bytes)
+                except Exception:
+                    pass
+            await self._navigate_to(tab.get("url") or "about:blank", record_tab=False)
+        else:
+            self._refresh_status()
+
+    async def _navigate_to(self, url: str, record_tab: bool = True) -> None:
         await self._save_scroll_position()
         url = normalize_url(url)
         self.args.url = url
         nav_url = self._prepare_nav_url(url)
         self._nav_url = nav_url
         self.url = url
+        if record_tab:
+            self._sync_active_tab_state()
         self._save_state()
         try:
             await self.send("Page.navigate", {"url": nav_url})
@@ -1781,11 +1902,30 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         base = getattr(self, "_profile_dir", os.path.abspath("chrome-profile"))
         return os.path.join(base, "tchrome-state.json")
 
+    def _sync_active_tab_state(self) -> None:
+        if not self.tabs:
+            self.tabs = [{"url": self.url, "title": self.title or self.url}]
+            self.active_tab = 0
+        if 0 <= self.active_tab < len(self.tabs):
+            tab = self.tabs[self.active_tab]
+            tab["url"] = self.url
+            tab["title"] = self.title or self.url
+            # keep saved scroll if known
+            sp = self._scroll_positions.get(self.url)
+            if sp:
+                tab["scroll"] = {"x": sp[0], "y": sp[1], "sig": sp[2]}
+
     def _save_state(self) -> None:
         try:
+            self._sync_active_tab_state()
             os.makedirs(os.path.dirname(self._state_path()), exist_ok=True)
+            data = {
+                "last_url": self.url,
+                "active_tab": self.active_tab,
+                "tabs": [{"url": t.get("url",""), "title": t.get("title",""), "scroll": t.get("scroll")} for t in self.tabs[:4]],
+            }
             with open(self._state_path(), "w", encoding="utf-8") as f:
-                json.dump({"last_url": self.url}, f)
+                json.dump(data, f)
         except Exception:
             pass
 
@@ -1935,6 +2075,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     else:
                         self._refresh_status()
                     return
+                for start, end, idx in getattr(self, "_status_tab_ranges", []):
+                    if start <= col <= end:
+                        await self._switch_tab(idx)
+                        return
                 qr = getattr(self, "_status_quit_range", None)
                 if qr and qr[0] <= col <= qr[1]:
                     tlog("quit via status bar click")
@@ -2077,7 +2221,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "t", "x", "1", "2", "3", "4") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -2088,6 +2232,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 items = await self._get_browser_history_items()
                 self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                 self._draw_menu()
+                return
+            if key == "t":
+                await self._new_tab()
+                return
+            if key == "x":
+                await self._close_tab()
+                return
+            if key in ("1", "2", "3", "4"):
+                await self._switch_tab(int(key) - 1)
                 return
             if key == "d":
                 if self.cdp:
@@ -2675,6 +2828,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def run(self) -> None:
         tlog(f"run start url={self.args.url}")
+        self._ensure_tabs()
         enc = getattr(self.args, "sixel_encoder", "auto")
         has_libsixel = libsixel_available()
         has_img2sixel = shutil.which("img2sixel") is not None
@@ -2835,19 +2989,69 @@ def main() -> None:
         args.retro_mode = "green"
     else:
         args.retro_mode = "none"
+    loaded_tabs = []
+    active_tab = 0
+    state_path = os.path.join(os.path.abspath("chrome-profile"), "tchrome-state.json")
+    state = {}
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f) or {}
+    except Exception:
+        state = {}
+    raw_tabs = state.get("tabs") if isinstance(state, dict) else None
+    if isinstance(raw_tabs, list):
+        for t in raw_tabs[:4]:
+            if isinstance(t, dict) and t.get("url"):
+                loaded_tabs.append({
+                    "url": str(t.get("url")),
+                    "title": str(t.get("title") or t.get("url")),
+                    "scroll": t.get("scroll") if isinstance(t.get("scroll"), dict) else None,
+                })
+    try:
+        active_tab = max(0, min(int(state.get("active_tab", 0)), max(0, len(loaded_tabs) - 1)))
+    except Exception:
+        active_tab = 0
+
     if args.url is None:
-        state_path = os.path.join(os.path.abspath("chrome-profile"), "tchrome-state.json")
-        last_url = ""
-        try:
-            with open(state_path, "r", encoding="utf-8") as f:
-                last_url = str(json.load(f).get("last_url") or "")
-        except Exception:
-            last_url = ""
-        args.url = normalize_url(last_url if last_url else "https://wikipedia.org")
+        last_url = str(state.get("last_url") or "") if isinstance(state, dict) else ""
+        if loaded_tabs:
+            active_tab = min(active_tab, len(loaded_tabs) - 1)
+            args.url = normalize_url(loaded_tabs[active_tab]["url"])
+        else:
+            args.url = normalize_url(last_url if last_url else "https://wikipedia.org")
     else:
         args.url = normalize_url(args.url)
+        # if URL given explicitly, select or add tab
+        if loaded_tabs:
+            found = None
+            for i, t in enumerate(loaded_tabs):
+                if t.get("url") == args.url:
+                    found = i
+                    break
+            if found is not None:
+                active_tab = found
+            else:
+                loaded_tabs.insert(0, {"url": args.url, "title": args.url, "scroll": None})
+                loaded_tabs = loaded_tabs[:4]
+                active_tab = 0
+        else:
+            loaded_tabs = [{"url": args.url, "title": args.url, "scroll": None}]
+            active_tab = 0
+
+    if not loaded_tabs:
+        loaded_tabs = [{"url": args.url, "title": args.url, "scroll": None}]
+        active_tab = 0
 
     app = BrowserApp(args)
+    app.tabs = loaded_tabs
+    app.active_tab = active_tab
+    for t in app.tabs:
+        sc = t.get("scroll")
+        if isinstance(sc, dict) and t.get("url"):
+            try:
+                app._scroll_positions[t["url"]] = (float(sc.get("x", 0)), float(sc.get("y", 0)), str(sc.get("sig", "")))
+            except Exception:
+                pass
     try:
         asyncio.run(app.run())
     except KeyboardInterrupt:
