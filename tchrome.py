@@ -33,9 +33,23 @@ from dataclasses import dataclass
 from typing import Optional
 
 
+_PROFILE_DIR = os.path.expanduser("~/.tchrome")
+
+
+def set_profile_dir(path: str) -> None:
+    global _PROFILE_DIR
+    _PROFILE_DIR = path
+    os.makedirs(_PROFILE_DIR, exist_ok=True)
+
+
+def profile_path(*parts: str) -> str:
+    os.makedirs(_PROFILE_DIR, exist_ok=True)
+    return os.path.join(_PROFILE_DIR, *parts)
+
+
 def tlog(msg: str) -> None:
     try:
-        with open("tchrome.log", "a", encoding="utf-8") as f:
+        with open(profile_path("tchrome.log"), "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:
         pass
@@ -759,7 +773,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         return "file://" + out
     async def setup_browser(self) -> None:
         import tempfile, urllib.request, urllib.parse
-        self._profile_dir = os.path.abspath("chrome-profile")
+        self._profile_dir = getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
         os.makedirs(self._profile_dir, exist_ok=True)
         chrome = self.args.chrome
         if not chrome:
@@ -1590,7 +1604,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self.term.write(bytes(out))
 
     def _chrome_profile_base(self) -> str:
-        return getattr(self, "_profile_dir", os.path.abspath("chrome-profile"))
+        return getattr(self, "_profile_dir", None) or getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
 
     def _read_bookmarks(self) -> list[dict]:
         import glob
@@ -1750,7 +1764,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not rows:
                 # fallback: copy to temp
                 try:
-                    fd, tmp = tempfile.mkstemp(prefix="tchrome-hist-", suffix=".db")
+                    os.makedirs(profile_path("tmp"), exist_ok=True)
+                    fd, tmp = tempfile.mkstemp(prefix="tchrome-hist-", suffix=".db", dir=profile_path("tmp"))
                     os.close(fd)
                     shutil.copy2(path, tmp)
                     try:
@@ -1983,7 +1998,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             pass
 
     def _state_path(self) -> str:
-        base = getattr(self, "_profile_dir", os.path.abspath("chrome-profile"))
+        base = self._chrome_profile_base()
         return os.path.join(base, "tchrome-state.json")
 
     def _sync_active_tab_state(self) -> None:
@@ -2246,7 +2261,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             lines.append(f"thread_dump_error={e}")
         msg = "\n".join(lines) + "\n"
         try:
-            with open("tchrome.log", "a", encoding="utf-8") as f:
+            with open(profile_path("tchrome.log"), "a", encoding="utf-8") as f:
                 f.write(msg)
         except Exception:
             pass
@@ -2636,7 +2651,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             cookies = r.get("cookies", [])
             if not cookies:
                 return None
-            fd, path = tempfile.mkstemp(prefix="tchrome-cookies-", suffix=".txt")
+            os.makedirs(profile_path("tmp"), exist_ok=True)
+            fd, path = tempfile.mkstemp(prefix="tchrome-cookies-", suffix=".txt", dir=profile_path("tmp"))
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("# Netscape HTTP Cookie File\n")
                 for c in cookies:
@@ -2816,7 +2832,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                             except Exception:
                                 pass
                             try:
-                                with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                                with open(profile_path("yt-dlp.log"), "a", encoding="utf-8") as lf:
                                     lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} cancelled ===\n")
                                     lf.write(f"URL: {target}\nCommand: {' '.join(cmd)}\n")
                             except Exception:
@@ -2839,7 +2855,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         self._download_proc = None
                     log_text = "\n".join(output_lines[-200:])
                     try:
-                        with open("yt-dlp.log", "a", encoding="utf-8") as lf:
+                        with open(profile_path("yt-dlp.log"), "a", encoding="utf-8") as lf:
                             status = "ok" if rc == 0 else f"rc={rc}"
                             lf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {status} ===\n")
                             lf.write(f"URL: {target}\n")
@@ -2848,7 +2864,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         pass
                     try:
-                        with open("tchrome.log", "a", encoding="utf-8") as lf:
+                        with open(profile_path("tchrome.log"), "a", encoding="utf-8") as lf:
                             status = "ok" if rc == 0 else f"rc={rc}"
                             lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} yt-dlp {status} url={target}\n")
                             lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} yt-dlp cmd: {' '.join(cmd)}\n")
@@ -2995,7 +3011,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 sys.stderr.write(self._exit_message)
                 sys.stderr.flush()
             # cleanup tmpdir
-            # Profile persisted to ./chrome-profile
+            # Profile persisted in configured profile directory
 
 
 def parse_cell_size(s: str) -> tuple[int, int]:
@@ -3048,6 +3064,7 @@ def main() -> None:
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
     ap.add_argument("--retro-green", action="store_true", help="Retro monochrome green display mode")
     ap.add_argument("--retro-amber", action="store_true", help="Retro monochrome amber display mode")
+    ap.add_argument("--profile", default=None, help="Profile directory (default: ~/.tchrome; existing ./.tchrome overrides; '.' uses ./.tchrome)")
     args = ap.parse_args()
     if args.hq:
         args.sixel_colors = 256
@@ -3059,9 +3076,26 @@ def main() -> None:
         args.retro_mode = "green"
     else:
         args.retro_mode = "none"
+
+    # Resolve profile dir
+    profile_arg = getattr(args, "profile", None)
+    if profile_arg == ".":
+        profile_dir = os.path.abspath(".tchrome")
+    elif profile_arg:
+        profile_dir = os.path.abspath(os.path.expanduser(profile_arg))
+    else:
+        local = os.path.abspath(".tchrome")
+        if os.path.isdir(local):
+            profile_dir = local
+        else:
+            profile_dir = os.path.expanduser("~/.tchrome")
+    os.makedirs(profile_dir, exist_ok=True)
+    args.profile_dir = profile_dir
+    set_profile_dir(profile_dir)
+
     loaded_tabs = []
     active_tab = 0
-    state_path = os.path.join(os.path.abspath("chrome-profile"), "tchrome-state.json")
+    state_path = os.path.join(profile_dir, "tchrome-state.json")
     state = {}
     try:
         with open(state_path, "r", encoding="utf-8") as f:
