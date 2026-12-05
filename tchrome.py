@@ -28,6 +28,8 @@ import tempfile
 import termios
 import time
 import tty
+import threading
+import queue
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
@@ -781,6 +783,11 @@ class BrowserApp:
         self.running = True
         self._shutdown: Optional[asyncio.Event] = None  # created in run() for loop compatibility
         self.frame_lock = asyncio.Lock()
+        # threaded GUI mode
+        self._gui_thread_mode = False
+        self._out_q = __import__('queue').Queue()
+        self._in_q = __import__('queue').Queue()
+        self._worker_error = None
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
         self._last_img: Optional[Image.Image] = None
@@ -808,6 +815,17 @@ class BrowserApp:
         self._scroll_positions: dict[str, tuple[float, float, str]] = {}
         self.tabs: list[dict] = []
         self.active_tab: int = 0
+
+    def _out_write(self, data: bytes) -> None:
+        if not data:
+            return
+        if getattr(self, "_gui_thread_mode", False):
+            try:
+                self._out_q.put_nowait(data)
+            except Exception:
+                pass
+        else:
+            self.term.write(data)
 
     def compute_layout(self) -> None:
         ts = self.term.size
@@ -1163,7 +1181,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         data = bytes(out)
         self._record_xfer(len(data))
         self._record_frame()
-        self.term.write(data)
+        self._out_write(data)
         if self._menu:
             self._draw_menu()
 
@@ -1448,7 +1466,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         else:
             out = bytearray()
             self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
 
     def _help_lines(self) -> list[str]:
         return [
@@ -1621,7 +1639,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 else:
                     out += seg_text.encode("utf-8", errors="replace")
             out += esc("[0m")
-        self.term.write(bytes(out))
+        self._out_write(bytes(out))
 
     async def _handle_menu_key(self, key: str) -> None:
         menu = self._menu
@@ -1923,7 +1941,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self.status_msg = f"nav err: {e}"
             out = bytearray()
             self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
 
     async def _nav_back_forward(self, direction: str) -> None:
         if not self.cdp:
@@ -1940,12 +1958,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self.status_msg = f"No {direction}"
                 out = bytearray()
                 self._draw_status(out)
-                self.term.write(bytes(out))
+                self._out_write(bytes(out))
         except Exception as e:
             self.status_msg = f"{direction} err: {e}"
             out = bytearray()
             self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
 
     def _chrome_profile_base(self) -> str:
         return getattr(self, "_profile_dir", None) or getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
@@ -2468,7 +2486,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self.status_rows > 0:
             out = bytearray()
             self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
 
     async def _scroll(self, action: str) -> None:
         if not self.cdp:
@@ -2848,7 +2866,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         else:
             if self.status_rows > 0:
                 self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
         if self._menu:
             self._menu.pop("rect", None)
             self._draw_menu()
@@ -2974,7 +2992,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 # force redraw of status by writing directly
                 out = bytearray()
                 self._draw_status(out)
-                self.term.write(bytes(out))
+                self._out_write(bytes(out))
                 return
             if ch == "b" and not await self._is_editing_text():
                 items = await self._get_bookmark_items()
@@ -3026,6 +3044,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     async def _input_loop(self) -> None:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[bytes] = asyncio.Queue()
+        use_reader = not getattr(self, "_gui_thread_mode", False)
 
         def on_readable():
             try:
@@ -3035,14 +3054,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if data:
                 q.put_nowait(data)
 
-        loop.add_reader(self.term.fd, on_readable)
+        if use_reader:
+            loop.add_reader(self.term.fd, on_readable)
         buf = b""
         try:
             while self.running:
                 try:
-                    chunk = await asyncio.wait_for(q.get(), timeout=0.2)
+                    if use_reader:
+                        chunk = await asyncio.wait_for(q.get(), timeout=0.2)
+                    else:
+                        chunk = await loop.run_in_executor(None, lambda: self._in_q.get(timeout=0.2))
                 except asyncio.TimeoutError:
                     continue
+                except Exception:
+                    continue
+                if not chunk:
+                    if not use_reader:
+                        # timeout placeholder shouldn't happen; keep going
+                        continue
+                    continue
+                if chunk == b"__TCHROME_QUIT__":
+                    self._request_quit()
+                    break
                 buf += chunk
                 while buf:
                     # SGR mouse: ESC [ < ... M/m
@@ -3176,7 +3209,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self.status_rows > 0:
             out = bytearray()
             self._draw_status(out)
-            self.term.write(bytes(out))
+            self._out_write(bytes(out))
         if self._menu:
             self._menu.pop("rect", None)
             self._draw_menu()
@@ -3235,7 +3268,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 if self.status_rows > 0:
                     out = bytearray()
                     self._draw_status(out)
-                    self.term.write(bytes(out))
+                    self._out_write(bytes(out))
             except Exception:
                 pass
             try:
@@ -3508,7 +3541,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             out = bytearray()
             self._draw_status(out)
             try:
-                self.term.write(bytes(out))
+                self._out_write(bytes(out))
             except Exception:
                 pass
 
@@ -3563,7 +3596,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if warnings:
             sys.stderr.flush()
             time.sleep(1.5)
-        self.term.enter()
+        if not getattr(self, "_gui_thread_mode", False):
+            self.term.enter()
         input_task = asyncio.create_task(self._input_loop())
         run_error: Optional[BaseException] = None
         try:
@@ -3592,34 +3626,34 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         finally:
             if not input_task.done():
                 input_task.cancel()
-            # Save state and restore terminal first so quit appears instant.
             try:
                 self._save_state()
             except Exception:
                 pass
-            try:
-                self.term.leave()
-            except Exception:
-                pass
-            if self._exit_message:
+            if not getattr(self, "_gui_thread_mode", False):
                 try:
-                    sys.stderr.write(self._exit_message)
+                    self.term.leave()
+                except Exception:
+                    pass
+                if self._exit_message:
+                    try:
+                        sys.stderr.write(self._exit_message)
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                if run_error is not None:
+                    try:
+                        traceback.print_exception(type(run_error), run_error, run_error.__traceback__)
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                try:
+                    sys.stdout.flush()
                     sys.stderr.flush()
                 except Exception:
                     pass
-            if run_error is not None:
-                try:
-                    traceback.print_exception(type(run_error), run_error, run_error.__traceback__)
-                    sys.stderr.flush()
-                except Exception:
-                    pass
-            try:
-                sys.stdout.flush()
-                sys.stderr.flush()
-            except Exception:
-                pass
 
-            # Cleanup after terminal restore (non-blocking where possible).
+            # Cleanup browser resources.
             try:
                 if self.cdp:
                     try:
@@ -3632,7 +3666,6 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 if self.chrome_proc:
                     self.chrome_proc.terminate()
                     try:
-                        # don't block long after terminal is restored
                         self.chrome_proc.wait(timeout=0.2)
                     except Exception:
                         try:
@@ -3641,10 +3674,20 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                             pass
             except Exception:
                 pass
+
+            if getattr(self, "_gui_thread_mode", False):
+                # Signal GUI thread to exit.
+                try:
+                    self._out_q.put_nowait(None)
+                except Exception:
+                    pass
             # cleanup tmpdir
             # Profile persisted in configured profile directory
-        if run_error is not None:
+        if run_error is not None and not getattr(self, "_gui_thread_mode", False):
             raise run_error
+        if run_error is not None:
+            # store for main thread
+            self._worker_error = run_error
 
 
 def parse_cell_size(s: str) -> tuple[int, int]:
@@ -3789,10 +3832,122 @@ def main() -> None:
                 app._scroll_positions[t["url"]] = (float(sc.get("x", 0)), float(sc.get("y", 0)), str(sc.get("sig", "")))
             except Exception:
                 pass
+
+    # Main display thread (GUI) + worker thread (Chromium/rendering/downloads).
+    app._gui_thread_mode = True
+    term = app.term
+    term.enter()
+
+    def worker():
+        try:
+            asyncio.run(app.run())
+        except BaseException as e:
+            app._worker_error = e
+            tlog(f"worker error: {e}")
+        finally:
+            try:
+                app._out_q.put_nowait(None)
+            except Exception:
+                pass
+
+    wt = threading.Thread(target=worker, daemon=True, name="tchrome-worker")
+    wt.start()
+
+    _NO_OUT = object()
     try:
-        asyncio.run(app.run())
+        import select as _select
+        saw_end = False
+        while not saw_end:
+            # Drain pending output to terminal.
+            while True:
+                try:
+                    item = app._out_q.get_nowait()
+                except Exception:
+                    item = _NO_OUT
+                if item is _NO_OUT:
+                    break
+                if item is None:
+                    saw_end = True
+                    break
+                if item:
+                    try:
+                        term.write(item)
+                    except Exception:
+                        pass
+            if saw_end:
+                break
+
+            # Read input on main thread and forward to worker.
+            try:
+                r, _, _ = _select.select([term.fd], [], [], 0.05)
+            except Exception:
+                r = []
+            if r:
+                try:
+                    data = os.read(term.fd, 4096)
+                except Exception:
+                    data = b""
+                if data:
+                    try:
+                        app._in_q.put_nowait(data)
+                    except Exception:
+                        pass
+
+            if not wt.is_alive() and app._out_q.empty():
+                break
     except KeyboardInterrupt:
-        pass
+        try:
+            app._request_quit()
+        except Exception:
+            app.running = False
+        try:
+            app._in_q.put_nowait(b"__TCHROME_QUIT__")
+        except Exception:
+            pass
+    finally:
+        try:
+            app._request_quit()
+        except Exception:
+            app.running = False
+        try:
+            app._in_q.put_nowait(b"__TCHROME_QUIT__")
+        except Exception:
+            pass
+        # Restore terminal immediately.
+        try:
+            term.leave()
+        except Exception:
+            pass
+        # Give worker a moment to cleanup browser resources.
+        try:
+            wt.join(timeout=1.5)
+        except Exception:
+            pass
+        # Drain any remaining output.
+        try:
+            while True:
+                item = app._out_q.get_nowait()
+                if item is None:
+                    break
+                if item:
+                    try:
+                        os.write(term.out_fd, item)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if app._exit_message:
+            try:
+                sys.stderr.write(app._exit_message)
+                sys.stderr.flush()
+            except Exception:
+                pass
+        if app._worker_error is not None:
+            try:
+                traceback.print_exception(type(app._worker_error), app._worker_error, app._worker_error.__traceback__)
+                sys.stderr.flush()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
