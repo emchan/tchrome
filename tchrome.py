@@ -1086,7 +1086,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "mono": " tchrome[BW]",
         }
         brand = brand_map.get(mode, " tchrome")
-        right = f"{self.viewport_w}x{self.viewport_h} | {fps} | {rate} | Quit (q) "
+        cycle = ["{0}x{1}".format(self.viewport_w, self.viewport_h), fps.strip(), rate.strip()]
+        metric = cycle[int(time.monotonic()) % len(cycle)]
+        right = f"{metric} | Quit (q) "
         tab_parts = []
         for i, t in enumerate(self.tabs[:4]):
             label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
@@ -2683,6 +2685,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             last_layout = cur_layout
             await self._apply_layout_change(force=True)
 
+    async def _status_tick_loop(self) -> None:
+        while self.running:
+            await asyncio.sleep(1)
+            if self.status_rows > 0 and not self._menu:
+                try:
+                    self._refresh_status()
+                except Exception:
+                    pass
+
     async def _video_detect_loop(self) -> None:
         await asyncio.sleep(2)
         while self.running:
@@ -3037,7 +3048,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     if self.running:
                         await self._apply_layout_change()
             asyncio.create_task(_late_apply())
-            await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop(), self._scroll_save_loop())
+            await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop(), self._scroll_save_loop(), self._status_tick_loop())
         finally:
             if not input_task.done():
                 input_task.cancel()
