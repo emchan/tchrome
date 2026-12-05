@@ -911,10 +911,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     if len(self._history) > 100:
                         self._history = self._history[-100:]
                 self._save_state()
+                asyncio.create_task(self._record_history_entry())
         elif method == "Runtime.executionContextCreated":
             pass
         elif method == "Page.loadEventFired":
             asyncio.create_task(self._restore_scroll_position(self.url))
+            asyncio.create_task(self._record_history_entry())
 
     async def _handle_frame(self, b64: str) -> None:
         if self.frame_lock.locked():
@@ -1311,7 +1313,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Search History (H)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1319,6 +1321,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def _open_find_prompt(self) -> None:
         self._menu = {"mode": "find", "selected": 0, "items": [], "input": ""}
+        self._draw_menu()
+
+    def _refresh_history_search_results(self) -> None:
+        menu = self._menu
+        if not menu or menu.get("mode") != "history_search":
+            return
+        q = menu.get("input", "")
+        if not q.strip():
+            menu["items"] = []
+            menu["selected"] = 0
+            return
+        try:
+            menu["items"] = self._search_history_pages(q, limit=10)
+        except Exception:
+            menu["items"] = []
+        menu["selected"] = min(menu.get("selected", 0), max(0, len(menu.get("items", [])) - 1))
+
+    async def _open_history_search(self) -> None:
+        if self._menu:
+            self._close_menu()
+        self._menu = {"mode": "history_search", "selected": 0, "items": [], "input": "", "title": "History search"}
+        self._refresh_history_search_results()
         self._draw_menu()
 
     def _close_menu(self) -> None:
@@ -1335,7 +1359,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "q quit   Q debug-quit   Ctrl-L refresh",
             "j/k scroll  Space/b page  g/G top/bottom",
             "o open URL  r reload  / find  n next",
-            "[ back  ] forward  ? help  h history",
+            "[ back  ] forward  ? help  h history  H search history",
             "t new tab  x close tab  1-4 switch tab",
             "a add bookmark  Ctrl-B bookmarks  d download",
             "c cycle color  Click brand: menu  Click URL: open",
@@ -1356,6 +1380,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return [f"Go to: {menu.get('input','')}", "Enter=go  Esc=cancel"]
         if menu["mode"] == "find":
             return [f"Find: {menu.get('input','')}", "Enter=find  Esc=cancel"]
+        if menu["mode"] == "history_search":
+            q = menu.get("input", "")
+            items = menu.get("items", [])
+            lines = [f"History search: {q}", "Enter=open  Esc=cancel  Up/Down=select"]
+            for i, it in enumerate(items[:10]):
+                prefix = "> " if i == menu.get("selected", 0) else "  "
+                label = it.get("label", it) if isinstance(it, dict) else str(it)
+                lines.append(f"{prefix}{label}")
+            if q.strip() and not items:
+                lines.append("  (no matches)")
+            elif not q.strip():
+                lines.append("  (type to search url/title/content)")
+            return lines
         if menu["mode"] == "help":
             return ["Help (Esc/Enter close)"] + self._help_lines()
         if menu["mode"] == "history":
@@ -1406,7 +1443,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         mode = menu.get("mode", "main")
         if key == "\x1b":
-            if mode in ("main", "find", "help"):
+            if mode in ("main", "find", "help", "history_search"):
                 self._close_menu()
             else:
                 menu["mode"] = "main"
@@ -1457,6 +1494,44 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
             if key and not key.startswith("\x1b"):
                 menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+            return
+
+        if mode == "history_search":
+            items = menu.get("items", [])
+            if key == "\x1b[A":
+                menu["selected"] = max(0, menu.get("selected", 0) - 1)
+                self._draw_menu()
+                return
+            if key == "\x1b[B":
+                menu["selected"] = min(max(0, len(items) - 1), menu.get("selected", 0) + 1)
+                self._draw_menu()
+                return
+            if key in ("\r", "\n"):
+                if items:
+                    sel = max(0, min(menu.get("selected", 0), len(items) - 1))
+                    item = items[sel]
+                    url = item.get("url", item) if isinstance(item, dict) else item
+                    url = str(url or "").strip()
+                    self._close_menu()
+                    if url:
+                        await self._navigate_to(url)
+                return
+            if key in ("\x7f", "\b"):
+                menu["input"] = menu.get("input", "")[:-1]
+                self._refresh_history_search_results()
+                self._draw_menu()
+                return
+            if len(key) == 1 and 32 <= ord(key) < 127:
+                menu["input"] = menu.get("input", "") + key
+                self._refresh_history_search_results()
+                self._draw_menu()
+                return
+            if key.startswith("\x1b"):
+                return
+            if key and not key.startswith("\x1b"):
+                menu["input"] = menu.get("input", "") + key
+                self._refresh_history_search_results()
                 self._draw_menu()
             return
 
@@ -1536,6 +1611,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._close_menu()
                 self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                 self._draw_menu()
+                return
+            if choice == "Search History (H)":
+                await self._open_history_search()
                 return
             if choice == "Help (?)":
                 await self._open_help()
@@ -1808,6 +1886,144 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self.status_msg = msg
         self._refresh_status()
 
+    async def _record_history_entry(self) -> None:
+        if not self.cdp:
+            return
+        url = (self.url or "").strip()
+        if not url or url.startswith("about:"):
+            return
+        js = """
+(() => {
+  const title = document.title || '';
+  const body = document.body;
+  let text = '';
+  try { text = body ? (body.innerText || '') : ''; } catch (e) { text = ''; }
+  return {title, text: String(text).slice(0, 20000)};
+})()
+"""
+        title = getattr(self, "title", "") or ""
+        content = ""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            v = r.get("result", {}).get("value") or {}
+            title = str(v.get("title") or title or "").strip()
+            content = str(v.get("text") or "").strip()
+        except Exception:
+            pass
+        if title:
+            self.title = title
+            try:
+                self._sync_active_tab_state()
+            except Exception:
+                pass
+        try:
+            await asyncio.to_thread(self._upsert_history_page, url, title, content)
+        except Exception:
+            pass
+
+    def _history_db_path(self) -> str:
+        return profile_path("history.sqlite3")
+
+    def _init_history_db(self, con) -> None:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pages (
+                url TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                url_lc TEXT NOT NULL DEFAULT '',
+                title_lc TEXT NOT NULL DEFAULT '',
+                content_lc TEXT NOT NULL DEFAULT '',
+                last_visited REAL NOT NULL DEFAULT 0,
+                visit_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        con.execute("CREATE INDEX IF NOT EXISTS idx_pages_last_visited ON pages(last_visited DESC)")
+
+    def _upsert_history_page(self, url: str, title: str, content: str) -> None:
+        import sqlite3
+        url = (url or "").strip()
+        if not url or url.startswith("about:") or url.startswith("file:///tmp/tchrome-md-"):
+            return
+        title = (title or "").strip()
+        content = (content or "").strip()
+        if len(content) > 20000:
+            content = content[:20000]
+        url_lc = url.lower()
+        title_lc = title.lower()
+        content_lc = content.lower()
+        now = time.time()
+        con = sqlite3.connect(self._history_db_path(), timeout=1)
+        try:
+            self._init_history_db(con)
+            con.execute(
+                """
+                INSERT INTO pages(url, title, content, url_lc, title_lc, content_lc, last_visited, visit_count)
+                VALUES(?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(url) DO UPDATE SET
+                    title=excluded.title,
+                    content=CASE WHEN excluded.content != '' THEN excluded.content ELSE pages.content END,
+                    url_lc=excluded.url_lc,
+                    title_lc=excluded.title_lc,
+                    content_lc=CASE WHEN excluded.content_lc != '' THEN excluded.content_lc ELSE pages.content_lc END,
+                    last_visited=excluded.last_visited,
+                    visit_count=pages.visit_count + 1
+                """,
+                (url, title, content, url_lc, title_lc, content_lc, now),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _search_history_pages(self, query: str, limit: int = 10) -> list[dict]:
+        import sqlite3
+        q = (query or "").strip().lower()
+        if not q:
+            return []
+        terms = [t for t in re.split(r"\s+", q) if t]
+        if not terms:
+            return []
+        con = sqlite3.connect(self._history_db_path(), timeout=1)
+        try:
+            self._init_history_db(con)
+            # coarse filter: any term appears in any field
+            where = " OR ".join(["(url_lc LIKE ? OR title_lc LIKE ? OR content_lc LIKE ?)"] * len(terms))
+            params = []
+            for t in terms:
+                like = f"%{t}%"
+                params.extend([like, like, like])
+            rows = con.execute(
+                f"SELECT url, title, url_lc, title_lc, content_lc, last_visited, visit_count FROM pages WHERE {where} ORDER BY last_visited DESC LIMIT 500",
+                params,
+            ).fetchall()
+        finally:
+            con.close()
+
+        scored = []
+        for url, title, url_lc, title_lc, content_lc, last_visited, visit_count in rows:
+            score = 0
+            for t in terms:
+                score += (url_lc or "").count(t)
+                score += (title_lc or "").count(t)
+                score += (content_lc or "").count(t)
+            if score <= 0:
+                continue
+            scored.append({
+                "url": url,
+                "title": title or "",
+                "score": score,
+                "last_visited": last_visited or 0,
+                "visit_count": visit_count or 0,
+            })
+        scored.sort(key=lambda x: (-x["score"], -x["last_visited"], -x["visit_count"]))
+        items = []
+        for it in scored[:limit]:
+            title = it["title"] or it["url"]
+            label = f"[{it['score']}] {title} - {it['url']}" if title != it["url"] else f"[{it['score']}] {it['url']}"
+            items.append({"label": label, "url": it["url"], "entryId": None, "score": it["score"]})
+        return items
+
     def _read_browser_history(self) -> list[dict]:
         import glob
         import sqlite3
@@ -1943,6 +2159,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._close_menu()
                     self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                     self._draw_menu()
+                elif choice == "Search History (H)":
+                    await self._open_history_search()
                 elif choice == "Help (?)":
                     await self._open_help()
                 elif choice == "Cycle Color Mode (c)":
@@ -1977,6 +2195,21 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     url = str(url)
                     if url:
                         await self._navigate_to(url)
+            else:
+                self._draw_menu()
+            return True
+        if mode == "history_search":
+            # lines: [prompt, hint, items...]
+            items = menu.get("items", [])
+            item_idx = idx - 2
+            if 0 <= item_idx < len(items):
+                menu["selected"] = item_idx
+                item = items[item_idx]
+                url = item.get("url", item) if isinstance(item, dict) else item
+                url = str(url or "").strip()
+                self._close_menu()
+                if url:
+                    await self._navigate_to(url)
             else:
                 self._draw_menu()
             return True
@@ -2400,7 +2633,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -2412,6 +2645,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
             if key == "?":
                 await self._open_help()
+                return
+            if key == "H":
+                await self._open_history_search()
                 return
             if key == "h":
                 items = await self._get_browser_history_items()
