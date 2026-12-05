@@ -1103,12 +1103,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if avail > 10:
                 display_url = url[:avail] + "..."
                 left = f"{brand} | {display_url}{extra} "
-        space = ts.cols - len(left) - len(right)
+        width = max(1, ts.cols - 1)  # avoid last-column autowrap
+        space = width - len(left) - len(right)
         if space >= 0:
             msg = left + (" " * space) + right
         else:
-            msg = (left + right)[: ts.cols]
-        msg = msg[: ts.cols].ljust(ts.cols)
+            msg = (left + right)[:width]
+        msg = msg[:width].ljust(width)
         # record clickable regions (1-based cols)
         bidx = msg.find(brand)
         self._status_brand_range = (bidx + 1, bidx + len(brand)) if bidx >= 0 else None
@@ -1145,7 +1146,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     x_col = idxp + len(part) - 1  # 1-based col of 'X'
                     self._status_tab_close_ranges.append((x_col, x_col, i))
                     search_from = idxp + len(part)
+        out += esc("[?7l")  # disable autowrap
         out += esc(f"[{status_row};1H")
+        out += esc("[2K")
         # build colored spans (0-based indexes)
         spans = []
         if bidx >= 0:
@@ -1220,6 +1223,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if pos < len(msg):
             out += msg[pos:].encode("utf-8", errors="replace")
         out += esc("[0m")
+        out += esc("[?7h")  # re-enable autowrap
 
     def _apply_retro_mode(self, img: Image.Image) -> Image.Image:
         return apply_retro_mode(img, getattr(self.args, "retro_mode", "none"), getattr(self, "_flicker_phase", 0))
@@ -2291,7 +2295,24 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         except Exception:
             return True
 
+    async def _full_refresh(self) -> None:
+        out = bytearray()
+        out += esc("[2J")
+        out += esc("[H")
+        self._last_frame_hash = None
+        self.status_msg = "refreshed (Ctrl-L)"
+        if self.last_frame_bytes:
+            # _draw_frame writes to terminal and redraws status
+            self._draw_frame(self.last_frame_bytes)
+        else:
+            if self.status_rows > 0:
+                self._draw_status(out)
+            self.term.write(bytes(out))
+
     async def _handle_key(self, key: str) -> None:
+        if key == "\x0c":  # Ctrl-L
+            await self._full_refresh()
+            return
         if key == "\x11":  # Ctrl-Q
             tlog("quit via Ctrl-Q")
             self.running = False
