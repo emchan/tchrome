@@ -1331,8 +1331,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "mono": " tchrome[BW]",
         }
         brand = brand_map.get(mode, " tchrome")
-        cycle = ["{0}x{1}".format(self.viewport_w, self.viewport_h), fps.strip(), rate.strip()]
-        metric = cycle[int(time.monotonic()) % len(cycle)]
+        res = "{0}x{1}".format(self.viewport_w, self.viewport_h)
+        cycle = [res, fps, rate]
+        metric_w = max(len(s) for s in cycle)
+        metric = cycle[int(time.monotonic()) % len(cycle)].rjust(metric_w)
         right = f"{dl}{metric} | Quit (q) "
         width = max(1, ts.cols - 1)  # avoid last-column autowrap
 
