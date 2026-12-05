@@ -185,6 +185,7 @@ Controls:
 - `Ctrl-L`: full redraw/refresh
 - `?`: help overlay
 - `o`: open URL prompt (blank); clicking the address in the status bar opens URL prompt prefilled with current URL
+- `s`: search the web with DuckDuckGo
 - `/`: find in page, `n`: next match
 - `j`/`k`: scroll, `Space`/`b`: page down/up, `g`/`G`: top/bottom
 - `[` / `]` or Backspace (when not editing text): back/forward

@@ -1554,7 +1554,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Search History (H)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
+        return ["Go to URL... (o)", "Search web (s)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Search History (H)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1562,6 +1562,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def _open_find_prompt(self) -> None:
         self._menu = {"mode": "find", "selected": 0, "items": [], "input": ""}
+        self._draw_menu()
+
+    async def _open_search_prompt(self) -> None:
+        if self._menu:
+            self._close_menu()
+        self._menu = {"mode": "search", "selected": 0, "items": [], "input": ""}
         self._draw_menu()
 
     def _refresh_history_search_results(self) -> None:
@@ -1599,7 +1605,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         return [
             "q quit   Q debug-quit   Ctrl-L refresh",
             "j/k scroll  Space/b page  g/G top/bottom",
-            "o open URL  r reload  / find  n next",
+            "o open URL  s web search  r reload  / find  n next",
             "[ back  ] forward  ? help  h history  H search history",
             "t new tab  x close tab  1-4 switch tab",
             "a add bookmark  Ctrl-B bookmarks  d download",
@@ -1621,6 +1627,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return [f"Go to: {menu.get('input','')}", "Enter=go  Esc=cancel"]
         if menu["mode"] == "find":
             return [f"Find: {menu.get('input','')}", "Enter=find  Esc=cancel"]
+        if menu["mode"] == "search":
+            return [f"Search (DuckDuckGo): {menu.get('input','')}", "Enter=search  Esc=cancel"]
         if menu["mode"] == "history_search":
             q = menu.get("input", "")
             items = menu.get("items", [])
@@ -1833,6 +1841,30 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._draw_menu()
             return
 
+        if mode == "search":
+            if key in ("\r", "\n"):
+                query = (menu.get("input", "") or "").strip()
+                self._close_menu()
+                if query:
+                    import urllib.parse
+                    url = "https://duckduckgo.com/?q=" + urllib.parse.quote_plus(query)
+                    await self._navigate_to(url)
+                return
+            if key in ("\x7f", "\b"):
+                menu["input"] = menu.get("input", "")[:-1]
+                self._draw_menu()
+                return
+            if len(key) == 1 and 32 <= ord(key) < 127:
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+                return
+            if key.startswith("\x1b"):
+                return
+            if key and not key.startswith("\x1b"):
+                menu["input"] = menu.get("input", "") + key
+                self._draw_menu()
+            return
+
         if mode == "history_search":
             items = menu.get("items", [])
             if key == "\x1b[A":
@@ -1908,6 +1940,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
         # main menu
         items = menu.get("items", [])
+        if key == "s":
+            await self._open_search_prompt()
+            return
         if key == "\x1b[A":
             menu["selected"] = (menu.get("selected", 0) - 1) % len(items)
             self._draw_menu()
@@ -1941,6 +1976,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if choice == "Add Bookmark (a)":
                 self._close_menu()
                 await self._add_bookmark()
+                return
+            if choice == "Search web (s)":
+                await self._open_search_prompt()
                 return
             if choice == "History (h)":
                 items = await self._get_browser_history_items()
@@ -2654,6 +2692,8 @@ except Exception:
                 elif choice == "Add Bookmark (a)":
                     self._close_menu()
                     await self._add_bookmark()
+                elif choice == "Search web (s)":
+                    await self._open_search_prompt()
                 elif choice == "History (h)":
                     items = await self._get_browser_history_items()
                     self._close_menu()
@@ -3162,7 +3202,7 @@ except Exception:
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "s", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
                 self._request_quit()
                 return
@@ -3207,6 +3247,9 @@ except Exception:
                     self._close_menu()
                 self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                 self._draw_menu()
+                return
+            if key == "s":
+                await self._open_search_prompt()
                 return
             if key == "r":
                 if self.cdp:
