@@ -3811,27 +3811,49 @@ def _render_startup_clock_frame(term: Terminal, progress: float, date_text: str,
             art_font = None
     # split points (approx chars): tch | ro | me
     split1, split2 = 16, 28
-    art_y = y + 10
-    for row in art:
-        row = row.rstrip("\n")
-        try:
-            bbox = draw.textbbox((0, 0), "█", font=art_font)
-            cw = max(1, (bbox[2] - bbox[0]))
-            ch = max(1, (bbox[3] - bbox[1]))
-        except Exception:
-            cw, ch = 10, 18
-        total_w = len(row) * cw
-        x0 = cx - total_w / 2
-        for i, ch_ in enumerate(row):
-            if i < split1:
-                color = (0, 255, 0)      # tch - green (status bar)
-            elif i < split2:
-                color = (255, 255, 255)   # ro - white (status bar)
-            else:
-                color = (255, 255, 0)     # me - yellow/amber (status bar)
-            if ch_ != " ":
-                draw.text((x0 + i * cw, art_y), ch_, fill=color, font=art_font)
-        art_y += ch + 3
+
+    # Green tint base, then scanline flicker over whole image (keeps brand colors).
+    try:
+        img = apply_retro_mode(img, "green", 0, scan_thickness=2)
+    except Exception:
+        pass
+    try:
+        # redraw art after green tint so it keeps its colors
+        draw = ImageDraw.Draw(img)
+        art_y2 = y + 10
+        for row in art:
+            row = row.rstrip("\n")
+            try:
+                bbox = draw.textbbox((0, 0), "M", font=art_font)
+                cw = max(1, (bbox[2] - bbox[0]))
+                ch = max(1, (bbox[3] - bbox[1]))
+            except Exception:
+                cw, ch = 10, 18
+            total_w = len(row) * cw
+            x0 = cx - total_w / 2
+            for i, ch_ in enumerate(row):
+                if i < split1:
+                    color = (0, 255, 0)
+                elif i < split2:
+                    color = (255, 255, 255)
+                else:
+                    color = (255, 255, 0)
+                if ch_ != " ":
+                    draw.text((x0 + i * cw, art_y2), ch_, fill=color, font=art_font)
+            art_y2 += ch + 3
+    except Exception:
+        pass
+    try:
+        sw, sh = img.size
+        dark = 60
+        t = 2
+        scan = Image.new("L", (1, sh))
+        scan.putdata([255 if (((yy + flicker_phase) // t) % 2) == 0 else dark for yy in range(sh)])
+        scan = scan.resize((sw, sh), Image.NEAREST)
+        mask = Image.merge("RGB", (scan, scan, scan))
+        img = ImageChops.multiply(img, mask)
+    except Exception:
+        pass
 
     out = bytearray()
     out += esc("[H")
