@@ -1516,12 +1516,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 lines.append("─" * 20)
                 lines.append(f"Preview (matched: {', '.join(terms)})")
                 if preview:
-                    # wrap preview to a reasonable width
-                    maxw = 100
-                    for j in range(0, len(preview), maxw):
-                        lines.append(preview[j:j + maxw])
-                        if len(lines) >= 2 + 10 + 1 + 4:  # prompt+hint + items + sep + preview header + 2 lines max
-                            break
+                    # show snippet as a single line (already windowed around match)
+                    lines.append(preview[:220])
                 else:
                     lines.append("(no preview)")
             return lines
@@ -2205,7 +2201,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         finally:
             con.close()
 
-        def _snippet(text: str, text_lc: str, terms_list: list[str], width: int = 120) -> str:
+        def _snippet(text: str, text_lc: str, terms_list: list[str], width: int = 50) -> str:
             text = re.sub(r"\s+", " ", (text or "")).strip()
             text_lc = text_lc or text.lower()
             if not text:
@@ -2217,7 +2213,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     pos = p
             if pos == -1:
                 return text[:width]
-            start = max(0, pos - 40)
+            before = max(8, width // 4)
+            start = max(0, pos - before)
             end = min(len(text), start + width)
             start = max(0, end - width)
             s = text[start:end]
@@ -2225,6 +2222,21 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 s = "..." + s
             if end < len(text):
                 s = s + "..."
+            # Ensure matched text is actually visible; fallback to lowercased window if indices mismatch.
+            if not any(t.lower() in s.lower() for t in terms_list):
+                tl = text.lower()
+                for t in terms_list:
+                    p = tl.find(t.lower())
+                    if p != -1:
+                        start2 = max(0, p - before)
+                        end2 = min(len(tl), start2 + width)
+                        start2 = max(0, end2 - width)
+                        s2 = tl[start2:end2]
+                        if start2 > 0:
+                            s2 = "..." + s2
+                        if end2 < len(tl):
+                            s2 = s2 + "..."
+                        return s2
             return s
 
         scored = []
@@ -2236,10 +2248,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 score += (content_lc or "").count(t)
             if score <= 0:
                 continue
-            # prefer content snippet; fall back to title/url
-            preview = _snippet(content or "", content_lc or "", terms)
+            # Prefer a snippet from a field that actually contains a match.
+            preview = ""
+            candidates = [
+                (content or "", content_lc or ""),
+                (title or "", title_lc or ""),
+                (url or "", url_lc or ""),
+            ]
+            for text, text_lc in candidates:
+                if not text:
+                    continue
+                tl = text_lc or text.lower()
+                if any(t in tl for t in terms):
+                    preview = _snippet(text, tl, terms, width=50)
+                    if preview:
+                        break
             if not preview:
-                preview = _snippet(title or url or "", (title_lc or url_lc or ""), terms)
+                # no direct match found in stored fields; show content/title fallback
+                for text, text_lc in candidates:
+                    if text:
+                        preview = _snippet(text, text_lc or text.lower(), terms, width=50)
+                        if preview:
+                            break
             scored.append({
                 "url": url,
                 "title": title or "",
