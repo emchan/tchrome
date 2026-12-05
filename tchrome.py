@@ -1167,7 +1167,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return f"{'0.0':>5} fps"
         return f"{(len(self._frame_times) - 1) / elapsed:>5.1f} fps"
 
-    def _draw_frame(self, sixel: bytes) -> None:
+    def _draw_frame(self, sixel: bytes, record_stats: bool = True, redraw_menu: bool = True) -> None:
         ts = self.term.size
         # Move to image origin (1-based rows/cols)
         row1 = (self.img_origin_y // ts.cell_h) + 1
@@ -1180,10 +1180,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self.status_rows > 0:
             self._draw_status(out)
         data = bytes(out)
-        self._record_xfer(len(data))
-        self._record_frame()
+        if record_stats:
+            self._record_xfer(len(data))
+            self._record_frame()
         self._out_write(data)
-        if self._menu:
+        if redraw_menu and self._menu:
             self._draw_menu()
 
     def _draw_status(self, out: bytearray) -> None:
@@ -1606,19 +1607,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if old_rect and old_rect != new_rect:
             otop, oleft, owidth, oheight = old_rect
             ntop, nleft, nwidth, nheight = new_rect
-            # Clear rows that are no longer covered.
-            old_rows = set(range(otop, otop + oheight))
-            new_rows = set(range(ntop, ntop + nheight))
-            for row in sorted(old_rows - new_rows):
-                out += esc(f"[{row};{oleft}H")
-                out += esc("[0m")
-                out += b" " * max(0, owidth)
-            # If width shrank, clear trailing columns on rows still covered.
-            if owidth > nwidth:
-                for row in sorted(old_rows & new_rows):
-                    out += esc(f"[{row};{oleft + nwidth}H")
+            needs_clear = (otop != ntop or oleft != nleft or owidth > nwidth or oheight > nheight)
+            if needs_clear and self.last_frame_bytes:
+                # Redraw underlying frame+status without stats/menu recursion.
+                self._draw_frame(self.last_frame_bytes, record_stats=False, redraw_menu=False)
+                ts = self.term.size
+                lines = self._menu_lines()
+                width = min(ts.cols, max((len(l) for l in lines), default=20) + 2)
+                height = min(len(lines), max(2, ts.rows - 1))
+                top = max(1, ts.rows - self.status_rows - height)
+                new_rect = (top, 1, width, height)
+            elif needs_clear:
+                old_rows = set(range(otop, otop + oheight))
+                new_rows = set(range(ntop, ntop + nheight))
+                for row in sorted(old_rows - new_rows):
+                    out += esc(f"[{row};{oleft}H")
                     out += esc("[0m")
-                    out += b" " * (owidth - nwidth)
+                    out += b" " * max(0, owidth)
+                if owidth > nwidth:
+                    for row in sorted(old_rows & new_rows):
+                        out += esc(f"[{row};{oleft + nwidth}H")
+                        out += esc("[0m")
+                        out += b" " * (owidth - nwidth)
 
         menu["rect"] = new_rect
         for i in range(height):
