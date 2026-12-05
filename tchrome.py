@@ -3285,8 +3285,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             cookies = r.get("cookies", [])
             if not cookies:
                 return None
-            os.makedirs(profile_path("tmp"), exist_ok=True)
-            fd, path = tempfile.mkstemp(prefix="tchrome-cookies-", suffix=".txt", dir=profile_path("tmp"))
+            cookie_dir = tempfile.gettempdir()
+            snap_common = os.path.expanduser("~/snap/yt-dlp/common")
+            if os.path.isdir(snap_common):
+                cookie_dir = snap_common
+            fd, path = tempfile.mkstemp(prefix="tchrome-cookies-", suffix=".txt", dir=cookie_dir)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("# Netscape HTTP Cookie File\n")
                 for c in cookies:
