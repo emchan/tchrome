@@ -4352,7 +4352,12 @@ def _render_startup_clock_frame(term: Terminal, progress: float, date_text: str,
             font_small = ImageFont.load_default()
         except Exception:
             font_small = None
-    lines = [(date_text, green, font_big), ("REWINDING TO UNIX EPOCH", dim, font_small)]
+    label = "SEARCHING FOR ARPANET TERMINAL ENTRYPOINT / TIME"
+    label_color = dim
+    if status_msg and "entrypoint found" in status_msg.lower():
+        label = "ENTRYPOINT FOUND... CONNECTING"
+        label_color = green
+    lines = [(date_text, green, font_big), (label, label_color, font_small)]
     y = cy + r + 20
     for line, color, font in lines:
         try:
@@ -4607,13 +4612,23 @@ def main() -> None:
     anim_start = time.monotonic()
     last_anim = 0.0
     anim_frame = 0
+    startup_recorded = False
     try:
         import select as _select
         from datetime import date, timedelta
         saw_end = False
         start_date = date.today()
-        epoch_date = date(1970, 1, 1)
-        total_days = max(1, (start_date - epoch_date).days)
+        target_date = date(1969, 10, 29)  # ARPANET first message
+        total_days = max(1, (start_date - target_date).days)
+        # Average startup duration (seconds) for animation timing.
+        avg_startup_s = 8.0
+        try:
+            with open(os.path.join(profile_dir, "tchrome-state.json"), "r", encoding="utf-8") as _sf:
+                _sd = json.load(_sf) or {}
+            if isinstance(_sd, dict) and _sd.get("avg_startup_s"):
+                avg_startup_s = max(1.0, float(_sd.get("avg_startup_s")))
+        except Exception:
+            pass
         while not saw_end:
             # Drain pending output to terminal.
             drained_any = False
@@ -4636,23 +4651,48 @@ def main() -> None:
             if saw_end:
                 break
 
-            # Startup animation (retro clock + epoch countdown) while Chrome loads.
+            # Startup animation (retro clock + ARPANET entrypoint/time search) while Chrome loads.
             if app._startup_animation_active:
                 now = time.monotonic()
                 if now - last_anim >= 0.1:
                     last_anim = now
                     elapsed = now - anim_start
-                    p = (elapsed % 3.0) / 3.0
+                    target_s = max(0.5, avg_startup_s * 0.8)
+                    p = min(1.0, max(0.0, elapsed / target_s))
                     days = int(round(total_days * (1.0 - p)))
                     days = max(0, min(total_days, days))
-                    d = epoch_date + timedelta(days=days)
+                    d = target_date + timedelta(days=days)
                     date_text = d.strftime("%Y-%m-%d")
+                    msg = app.status_msg or "starting chrome..."
+                    if p >= 1.0:
+                        msg = "entrypoint found... connecting"
                     try:
-                        frame = _render_startup_clock_frame(term, p, date_text, app.status_msg or "starting chrome...", flicker_phase=anim_frame)
+                        frame = _render_startup_clock_frame(term, p, date_text, msg, flicker_phase=anim_frame)
                         term.write(frame)
                         anim_frame += 1
                     except Exception:
                         pass
+            elif not startup_recorded:
+                # Record actual startup duration for next run.
+                startup_recorded = True
+                try:
+                    elapsed = time.monotonic() - anim_start
+                    if elapsed > 0.2:
+                        sp = os.path.join(profile_dir, "tchrome-state.json")
+                        try:
+                            with open(sp, "r", encoding="utf-8") as _sf:
+                                _sd = json.load(_sf) or {}
+                        except Exception:
+                            _sd = {}
+                        if not isinstance(_sd, dict):
+                            _sd = {}
+                        old = float(_sd.get("avg_startup_s", elapsed) or elapsed)
+                        # simple moving average
+                        _sd["avg_startup_s"] = round((old * 0.7) + (elapsed * 0.3), 3)
+                        with open(sp, "w", encoding="utf-8") as _sf:
+                            json.dump(_sd, _sf)
+                except Exception:
+                    pass
 
             # Read input on main thread and forward to worker.
             timeout = 0.05 if not app._startup_animation_active else 0.02
