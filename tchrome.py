@@ -1392,6 +1392,23 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 lines.append("  (no matches)")
             elif not q.strip():
                 lines.append("  (type to search url/title/content)")
+            # preview box for highlighted item
+            if items:
+                sel = max(0, min(menu.get("selected", 0), len(items) - 1))
+                item = items[sel] if isinstance(items[sel], dict) else {}
+                terms = item.get("terms") or []
+                preview = str(item.get("preview") or "").strip()
+                lines.append("─" * 20)
+                lines.append(f"Preview (matched: {', '.join(terms)})")
+                if preview:
+                    # wrap preview to a reasonable width
+                    maxw = 100
+                    for j in range(0, len(preview), maxw):
+                        lines.append(preview[j:j + maxw])
+                        if len(lines) >= 2 + 10 + 1 + 4:  # prompt+hint + items + sep + preview header + 2 lines max
+                            break
+                else:
+                    lines.append("(no preview)")
             return lines
         if menu["mode"] == "help":
             return ["Help (Esc/Enter close)"] + self._help_lines()
@@ -1414,17 +1431,85 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         lines.append("Up/Down Enter Esc")
         return lines
 
+    def _menu_line_segments(self, menu: dict, line_index: int, text: str) -> list[tuple[str, str]]:
+        """Return [(segment_text, style)] where style is 'normal' or 'match'."""
+        if menu.get("mode") != "history_search":
+            return [(text, "normal")]
+        items = menu.get("items", [])
+        # preview starts at: prompt, hint, items, separator, preview header
+        preview_start = 2 + min(len(items), 10) + 1
+        if line_index < preview_start:
+            return [(text, "normal")]
+        sel = max(0, min(menu.get("selected", 0), len(items) - 1)) if items else 0
+        item = items[sel] if items and isinstance(items[sel], dict) else {}
+        terms = [t for t in (item.get("terms") or []) if t]
+        if not terms:
+            return [(text, "normal")]
+        lower = text.lower()
+        spans = []
+        for t in terms:
+            tl = str(t).lower()
+            if not tl:
+                continue
+            start = 0
+            while True:
+                p = lower.find(tl, start)
+                if p == -1:
+                    break
+                spans.append((p, p + len(tl)))
+                start = p + len(tl)
+        if not spans:
+            return [(text, "normal")]
+        spans.sort()
+        merged = []
+        for a, b in spans:
+            if not merged or a > merged[-1][1]:
+                merged.append([a, b])
+            else:
+                merged[-1][1] = max(merged[-1][1], b)
+        segs: list[tuple[str, str]] = []
+        pos = 0
+        for a, b in merged:
+            if a > pos:
+                segs.append((text[pos:a], "normal"))
+            segs.append((text[a:b], "match"))
+            pos = b
+        if pos < len(text):
+            segs.append((text[pos:], "normal"))
+        return segs or [(text, "normal")]
+
     def _draw_menu(self) -> None:
         menu = self._menu
         if not menu:
             return
         ts = self.term.size
+        old_rect = menu.get("rect")
         lines = self._menu_lines()
         width = min(ts.cols, max((len(l) for l in lines), default=20) + 2)
         height = min(len(lines), max(2, ts.rows - 1))
         top = max(1, ts.rows - self.status_rows - height)
+        new_rect = (top, 1, width, height)
+
         out = bytearray()
-        menu["rect"] = (top, 1, width, height)
+        # Clear stale area from previous menu rect (size/position can change).
+        if old_rect and old_rect != new_rect:
+            otop, oleft, owidth, oheight = old_rect
+            ntop, nleft, nwidth, nheight = new_rect
+            # Clear rows that are no longer covered.
+            old_rows = set(range(otop, otop + oheight))
+            new_rows = set(range(ntop, ntop + nheight))
+            for row in sorted(old_rows - new_rows):
+                out += esc(f"[{row};{oleft}H")
+                out += esc("[0m")
+                out += b" " * max(0, owidth)
+            # If width shrank, clear trailing columns on rows still covered.
+            if owidth > nwidth:
+                for row in sorted(old_rows & new_rows):
+                    out += esc(f"[{row};{oleft + nwidth}H")
+                    out += esc("[0m")
+                    out += b" " * (owidth - nwidth)
+
+        menu["rect"] = new_rect
         for i in range(height):
             row = top + i
             text = lines[i] if i < len(lines) else ""
@@ -1433,7 +1518,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             out += esc(f"[{row};1H")
             out += esc("[0m")
             out += esc("[7m")
-            out += text.encode("utf-8", errors="replace")
+            segs = self._menu_line_segments(menu, i, text)
+            for seg_text, style in segs:
+                if style == "match":
+                    out += esc("[0m") + esc("[1;31m") + seg_text.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
+                else:
+                    out += seg_text.encode("utf-8", errors="replace")
             out += esc("[0m")
         self.term.write(bytes(out))
 
@@ -1994,14 +2084,36 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 like = f"%{t}%"
                 params.extend([like, like, like])
             rows = con.execute(
-                f"SELECT url, title, url_lc, title_lc, content_lc, last_visited, visit_count FROM pages WHERE {where} ORDER BY last_visited DESC LIMIT 500",
+                f"SELECT url, title, content, url_lc, title_lc, content_lc, last_visited, visit_count FROM pages WHERE {where} ORDER BY last_visited DESC LIMIT 500",
                 params,
             ).fetchall()
         finally:
             con.close()
 
+        def _snippet(text: str, text_lc: str, terms_list: list[str], width: int = 120) -> str:
+            text = re.sub(r"\s+", " ", (text or "")).strip()
+            text_lc = text_lc or text.lower()
+            if not text:
+                return ""
+            pos = -1
+            for t in terms_list:
+                p = text_lc.find(t)
+                if p != -1 and (pos == -1 or p < pos):
+                    pos = p
+            if pos == -1:
+                return text[:width]
+            start = max(0, pos - 40)
+            end = min(len(text), start + width)
+            start = max(0, end - width)
+            s = text[start:end]
+            if start > 0:
+                s = "..." + s
+            if end < len(text):
+                s = s + "..."
+            return s
+
         scored = []
-        for url, title, url_lc, title_lc, content_lc, last_visited, visit_count in rows:
+        for url, title, content, url_lc, title_lc, content_lc, last_visited, visit_count in rows:
             score = 0
             for t in terms:
                 score += (url_lc or "").count(t)
@@ -2009,19 +2121,32 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 score += (content_lc or "").count(t)
             if score <= 0:
                 continue
+            # prefer content snippet; fall back to title/url
+            preview = _snippet(content or "", content_lc or "", terms)
+            if not preview:
+                preview = _snippet(title or url or "", (title_lc or url_lc or ""), terms)
             scored.append({
                 "url": url,
                 "title": title or "",
                 "score": score,
                 "last_visited": last_visited or 0,
                 "visit_count": visit_count or 0,
+                "preview": preview,
+                "terms": terms,
             })
         scored.sort(key=lambda x: (-x["score"], -x["last_visited"], -x["visit_count"]))
         items = []
         for it in scored[:limit]:
             title = it["title"] or it["url"]
             label = f"[{it['score']}] {title} - {it['url']}" if title != it["url"] else f"[{it['score']}] {it['url']}"
-            items.append({"label": label, "url": it["url"], "entryId": None, "score": it["score"]})
+            items.append({
+                "label": label,
+                "url": it["url"],
+                "entryId": None,
+                "score": it["score"],
+                "preview": it.get("preview", ""),
+                "terms": it.get("terms", []),
+            })
         return items
 
     def _read_browser_history(self) -> list[dict]:
@@ -2617,6 +2742,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if self.status_rows > 0:
                 self._draw_status(out)
             self.term.write(bytes(out))
+        if self._menu:
+            self._menu.pop("rect", None)
+            self._draw_menu()
 
     async def _handle_key(self, key: str) -> None:
         if key == "\x0c":  # Ctrl-L
@@ -2942,6 +3070,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             out = bytearray()
             self._draw_status(out)
             self.term.write(bytes(out))
+        if self._menu:
+            self._menu.pop("rect", None)
+            self._draw_menu()
         return True
 
     async def _resize_loop(self) -> None:
