@@ -1345,49 +1345,50 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 label = label[: max_label - 1] + "…"
             return label
 
+        def _build_tabs(tabs_list: list[dict], max_label_cap: int) -> tuple[list[str], str]:
+            parts = []
+            for i, t in enumerate(tabs_list):
+                mark = "*" if i == self.active_tab else ""
+                label = _tab_label(i, t, max_label_cap)
+                parts.append(f"[{i+1}:{label}{mark} X]")
+            return parts, "".join(parts)
+
         tab_parts = []
         tabs = list(self.tabs[:4])
         if tabs:
-            # size tabs to fill available status bar width
-            fixed = len(brand) + 3 + 3 + len(display_url) + len(extra) + 1 + len(right)
-            avail_for_tabs = width - fixed
-            # per-tab overhead: [n: ... mark X] => "[" + str(i+1) + ":" + mark + " X]"
-            overhead = 0
-            for i, _t in enumerate(tabs):
-                mark = "*" if i == self.active_tab else ""
-                overhead += len(f"[{i+1}:{mark} X]")
-            labels_budget = max(len(tabs), avail_for_tabs - overhead)
-            base = labels_budget // len(tabs)
-            rem = labels_budget % len(tabs)
-            for i, t in enumerate(tabs):
-                mark = "*" if i == self.active_tab else ""
-                max_label = base + (1 if i < rem else 0)
-                label = _tab_label(i, t, max_label)
-                tab_parts.append(f"[{i+1}:{label}{mark} X]")
-            tabs_str = "".join(tab_parts)
-            left = f"{brand} | {tabs_str} | {display_url}{extra} "
-            # if still too wide (small terminal), shrink URL then labels minimally
+            # Reserve space for tabs first; URL gets remaining space (so tabs never hidden).
+            # First pass: compact tabs so URL can have some room.
+            min_label = 6
+            max_label = min_label
+            tab_parts, tabs_str = _build_tabs(tabs, max_label)
+            fixed_no_url = len(brand) + 3 + len(tabs_str) + 3 + len(extra) + 1 + len(right)
+            avail_url = width - fixed_no_url
+            # If there's lots of room, let tabs grow (but keep URL visible).
+            if avail_url > 24:
+                extra_room = avail_url - 24
+                grow = extra_room // max(1, len(tabs))
+                max_label = min(24, min_label + grow)
+                tab_parts, tabs_str = _build_tabs(tabs, max_label)
+                fixed_no_url = len(brand) + 3 + len(tabs_str) + 3 + len(extra) + 1 + len(right)
+                avail_url = width - fixed_no_url
+            # Trim URL to fit.
+            if avail_url < 0:
+                # shrink tabs to minimum labels
+                tab_parts, tabs_str = _build_tabs(tabs, 3)
+                fixed_no_url = len(brand) + 3 + len(tabs_str) + 3 + len(extra) + 1 + len(right)
+                avail_url = width - fixed_no_url
+            if avail_url <= 0:
+                display_url = ""
+            elif len(display_url) > avail_url:
+                if avail_url > 3:
+                    display_url = url[: max(0, avail_url - 3)] + "..."
+                else:
+                    display_url = url[:avail]
+            left = f"{brand} | {tabs_str} | {display_url}{extra} " if display_url or extra else f"{brand} | {tabs_str} "
+            # Final safety: if still too wide, drop URL entirely.
             if len(left) + len(right) > width:
-                avail = width - (len(brand) + 3 + len(tabs_str) + 3 + 3 + len(extra) + 1 + len(right))
-                if avail > 10:
-                    display_url = url[:avail] + "..."
-                    left = f"{brand} | {tabs_str} | {display_url}{extra} "
-            if len(left) + len(right) > width:
-                # fall back to compact tabs
-                tab_parts = []
-                for i, t in enumerate(tabs):
-                    mark = "*" if i == self.active_tab else ""
-                    label = _tab_label(i, t, 10)
-                    tab_parts.append(f"[{i+1}:{label}{mark} X]")
-                tabs_str = "".join(tab_parts)
-                left = f"{brand} | {tabs_str} | {display_url}{extra} "
-                if len(left) + len(right) > width:
-                    avail = width - (len(brand) + 3 + len(tabs_str) + 3 + 3 + len(extra) + 1 + len(right))
-                    if avail > 10:
-                        display_url = url[:avail] + "..."
-                    else:
-                        display_url = ""
-                    left = f"{brand} | {tabs_str} | {display_url}{extra} " if display_url or extra else f"{brand} | {tabs_str} "
+                display_url = ""
+                left = f"{brand} | {tabs_str} |{extra} " if extra else f"{brand} | {tabs_str} "
         else:
             tabs_str = ""
             left = f"{brand} | {display_url}{extra} "
@@ -1409,8 +1410,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         bidx = msg.find(brand)
         self._status_brand_range = (bidx + 1, bidx + len(brand)) if bidx >= 0 else None
         marker = f" | {display_url}"
-        uidx = msg.find(marker)
-        if uidx >= 0:
+        uidx = msg.find(marker) if display_url else -1
+        if uidx >= 0 and display_url:
             ustart = uidx + len(" | ")
             uend = ustart + len(display_url)
             self._status_url_range = (ustart + 1, uend)
