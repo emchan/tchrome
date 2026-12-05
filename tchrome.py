@@ -473,7 +473,7 @@ def _draw_hover_x(img: Image.Image, hover_pos: Optional[tuple[int, int]]) -> Ima
     img = img.copy()
     draw = ImageDraw.Draw(img)
     size = 8
-    color = (255, 80, 80)
+    color = (80, 255, 120)
     outline = (0, 0, 0)
     # outline for visibility
     for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
@@ -579,7 +579,8 @@ class CDP:
         self._listeners.append(cb)
 
     async def send(self, method: str, params: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
-        assert self.ws
+        if not self.ws:
+            raise RuntimeError("CDP not connected")
         self._id += 1
         msg_id = self._id
         fut = asyncio.get_running_loop().create_future()
@@ -3268,7 +3269,9 @@ except Exception:
             self._hover_redraw_busy = False
 
     async def _handle_mouse(self, m: dict) -> None:
-        if not self.cdp:
+        if not self.cdp or not getattr(self.cdp, "ws", None):
+            self.status_msg = "CDP: disconnected"
+            self._refresh_status()
             return
         pos = self._map_mouse(m["col"], m["row"])
         # Hover tracking (any mouse event with position)
@@ -3690,7 +3693,15 @@ except Exception:
                             buf = buf[j + 1:]
                             m = decode_sgr_mouse(seq)
                             if m:
-                                await self._handle_mouse(m)
+                                try:
+                                    await self._handle_mouse(m)
+                                except Exception as e:
+                                    tlog(f"mouse err: {e}")
+                                    if "CDP not connected" in str(e) or "not attached" in str(e).lower():
+                                        self.status_msg = "CDP: disconnected"
+                                        self._refresh_status()
+                                    else:
+                                        pass
                             continue
                         elif j >= len(buf):
                             break  # incomplete
