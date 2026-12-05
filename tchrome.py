@@ -3592,15 +3592,25 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             warnings.append("deno not found; YouTube downloads may fail (403/JS runtime). Install: https://deno.land/#installation")
         for w in warnings:
             tlog(f"warning: {w}")
-            sys.stderr.write(f"Warning: {w}\n")
-        if warnings:
+            if not getattr(self, "_gui_thread_mode", False):
+                sys.stderr.write(f"Warning: {w}\n")
+        if warnings and not getattr(self, "_gui_thread_mode", False):
             sys.stderr.flush()
             time.sleep(1.5)
+        if warnings and getattr(self, "_gui_thread_mode", False):
+            # show first warning in status; don't delay startup
+            self.status_msg = warnings[0][:120]
         if not getattr(self, "_gui_thread_mode", False):
             self.term.enter()
         input_task = asyncio.create_task(self._input_loop())
         run_error: Optional[BaseException] = None
         try:
+            # Draw initial GUI before slow browser startup.
+            self.status_msg = "starting..."
+            if self.status_rows > 0:
+                out = bytearray()
+                self._draw_status(out)
+                self._out_write(bytes(out))
             for _ in range(10):
                 if self.term._sixel_supported is not None:
                     break
@@ -3611,6 +3621,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     "tchrome requires a SIXEL-capable terminal (e.g. xterm -ti vt340, mlterm, foot, contour, WezTerm with SIXEL enabled).\n"
                 )
                 return
+            self.status_msg = "starting chrome..."
+            if self.status_rows > 0:
+                out = bytearray()
+                self._draw_status(out)
+                self._out_write(bytes(out))
             await self.setup_browser()
             await asyncio.sleep(0.2)
             await self._apply_layout_change()
