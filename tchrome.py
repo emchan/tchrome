@@ -529,9 +529,11 @@ class CDP:
 
     async def connect(self) -> None:
         self.ws = await websockets.connect(self.ws_url, max_size=32 * 1024 * 1024)
+        tlog(f"cdp connected: {self.ws_url}")
         self._recv_task = asyncio.create_task(self._recv_loop())
 
     async def close(self) -> None:
+        tlog("cdp close requested")
         if self._recv_task:
             self._recv_task.cancel()
             try:
@@ -562,11 +564,15 @@ class CDP:
                         except Exception:
                             pass
         except asyncio.CancelledError:
+            tlog("cdp recv loop cancelled")
             pass
         except Exception as e:
+            tlog(f"cdp recv loop ended: {e}")
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(e)
+        else:
+            tlog("cdp recv loop ended: websocket closed")
 
     def on_event(self, cb) -> None:
         self._listeners.append(cb)
@@ -2188,6 +2194,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "profile_dir": self._chrome_profile_base(),
             "created_at": time.time(),
             "last_used": time.time(),
+            "tchrome_pid": os.getpid(),
         }
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -2201,6 +2208,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if not d:
             return
         d["last_used"] = time.time()
+        d["tchrome_pid"] = os.getpid()
         p = self._browser_session_path()
         try:
             with open(p, "w", encoding="utf-8") as f:
@@ -2214,10 +2222,18 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         except Exception:
             pass
 
-    def _spawn_browser_reaper(self, pid: int, ws_url: str, session_path: str, delay: int = 300) -> None:
+    def _spawn_browser_reaper(self, pid: int, ws_url: str, session_path: str, delay: int = 30) -> None:
         code = r'''
 import json, os, time, sys
 pid=int(sys.argv[1]); delay=int(sys.argv[2]); session_path=sys.argv[3]; ws_url=sys.argv[4]
+log_path=os.path.join(os.path.dirname(session_path), "tchrome.log")
+def log(msg):
+    try:
+        with open(log_path,'a',encoding='utf-8') as f:
+            f.write(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + msg + '\n')
+    except Exception:
+        pass
+log(f"reaper: scheduled pid={pid} delay={delay}s")
 time.sleep(delay)
 try:
     with open(session_path,'r',encoding='utf-8') as f:
@@ -2228,30 +2244,56 @@ if not isinstance(d, dict):
     d={}
 # if session changed, don't kill
 if d.get('pid') != pid or d.get('ws_url') != ws_url:
+    log(f"reaper: skip pid={pid} (session changed)")
     sys.exit(0)
+# if owning tchrome is still alive, don't kill
+try:
+    tpid = int(d.get('tchrome_pid') or 0)
+except Exception:
+    tpid = 0
+if tpid > 0:
+    try:
+        os.kill(tpid, 0)
+        tchrome_alive = True
+    except Exception:
+        tchrome_alive = False
+    if tchrome_alive:
+        log(f"reaper: skip pid={pid} (tchrome still alive tchrome_pid={tpid})")
+        sys.exit(0)
 # if recently used, don't kill
 try:
     lu=float(d.get('last_used') or d.get('created_at') or 0)
 except Exception:
     lu=0
 if time.time() - lu < delay - 5:
+    log(f"reaper: skip pid={pid} (session recently used)")
     sys.exit(0)
+log(f"reaper: terminating pid={pid}")
 try:
     os.kill(pid, 15)
-except Exception:
-    pass
+except Exception as e:
+    log(f"reaper: term failed pid={pid} err={e}")
 time.sleep(1)
 try:
     os.kill(pid, 0)
-    os.kill(pid, 9)
+    alive = True
 except Exception:
-    pass
+    alive = False
+if alive:
+    try:
+        os.kill(pid, 9)
+        log(f"reaper: killed -9 pid={pid}")
+    except Exception as e:
+        log(f"reaper: kill -9 failed pid={pid} err={e}")
+else:
+    log(f"reaper: exited after term pid={pid}")
 try:
     if os.path.exists(session_path):
         with open(session_path,'r',encoding='utf-8') as f:
             d2=json.load(f)
         if isinstance(d2, dict) and d2.get('pid') == pid:
             os.unlink(session_path)
+            log(f"reaper: removed session file pid={pid}")
 except Exception:
     pass
 '''
@@ -4043,7 +4085,7 @@ except Exception:
                         self._touch_browser_session()
                     except Exception:
                         pass
-                    self._spawn_browser_reaper(int(pid), str(ws_url), self._browser_session_path(), delay=300)
+                    self._spawn_browser_reaper(int(pid), str(ws_url), self._browser_session_path(), delay=30)
                 else:
                     if self.chrome_proc:
                         self.chrome_proc.terminate()
