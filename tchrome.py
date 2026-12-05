@@ -3348,53 +3348,6 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         os.makedirs("downloads", exist_ok=True)
         tlog(f"download requested: explicit={url} candidates={len(self.video_urls)} page={self.url}")
 
-        async def _pick_closest_720(candidates: list[str], cookies_path: Optional[str] = None) -> str:
-            # Probe candidate resolutions in parallel and pick closest to 720p.
-            probe = candidates[:10]
-            total = len(probe)
-            done = 0
-            sem = asyncio.Semaphore(10)
-
-            async def _probe_one(cand: str):
-                nonlocal done
-                async with sem:
-                    try:
-                        cmd = [ytdlp, "--no-playlist", "--no-warnings"]
-                        if cookies_path:
-                            cmd += ["--cookies", cookies_path]
-                        cmd += [
-                            "-S", "res:720",
-                            "-f", "bestvideo*+bestaudio/best",
-                            "--print", "%(height)s",
-                            cand,
-                        ]
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.DEVNULL,
-                        )
-                        out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
-                        s = out.decode("utf-8", "replace").strip().splitlines()
-                        h_str = s[-1].strip() if s else "NA"
-                        height = int(float(h_str)) if h_str not in ("NA", "None", "") else -1
-                    except Exception:
-                        height = -1
-                    done += 1
-                    self.status_msg = f"DL videos: probing {done}/{total}"
-                    self._refresh_status()
-                    return cand, height
-
-            results = await asyncio.gather(*(_probe_one(c) for c in probe))
-            best_url = probe[0]
-            best_dist = 10**9
-            for cand, height in results:
-                if height > 0:
-                    dist = abs(height - 720)
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_url = cand
-            return best_url
-
         async def _run(prefer_any: bool = False):
             page_url = self.url
             candidates = [url] if url else (self.video_urls[:] or [self.url])
@@ -3411,14 +3364,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         pass
             try:
-                if prefer_any:
-                    self.status_msg = "DL videos: selecting source (any resolution)..."
-                    self._refresh_status()
-                    target = candidates[0]
-                else:
-                    self.status_msg = "DL videos: selecting 720p..."
-                    self._refresh_status()
-                    target = await _pick_closest_720(candidates, cookies_path) if len(candidates) > 1 else candidates[0]
+                target = candidates[0]
                 tlog(f"download target selected: {target} cookies={'yes' if cookies_path else 'no'} prefer_any={prefer_any}")
 
                 if self.url != page_url:
