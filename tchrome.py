@@ -1073,7 +1073,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         ts = self.term.size
         status_row = ts.rows
         url = self.url
-        extra = f" | {self.status_msg}" if getattr(self, "status_msg", "") else ""
+        status_msg = getattr(self, "status_msg", "") or ""
+        extra = f" | {status_msg}" if status_msg and not status_msg.startswith("DL videos:") else ""
+        dl = f"{status_msg} | " if status_msg.startswith("DL videos:") else ""
         rate = self._xfer_rate_str()
         fps = self._fps_str()
         display_url = url
@@ -1088,24 +1090,72 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         brand = brand_map.get(mode, " tchrome")
         cycle = ["{0}x{1}".format(self.viewport_w, self.viewport_h), fps.strip(), rate.strip()]
         metric = cycle[int(time.monotonic()) % len(cycle)]
-        right = f"{metric} | Quit (q) "
-        tab_parts = []
-        for i, t in enumerate(self.tabs[:4]):
-            label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
-            label = re.sub(r"^https?://(www\.)?", "", label)
-            label = label.rstrip("/")
-            if len(label) > 10:
-                label = label[:9] + "…"
-            mark = "*" if i == self.active_tab else ""
-            tab_parts.append(f"[{i+1}:{label}{mark} X]")
-        tabs_str = "".join(tab_parts) if tab_parts else ""
-        left = f"{brand} | {tabs_str} | {display_url}{extra} " if tabs_str else f"{brand} | {display_url}{extra} "
-        if len(left) + len(right) > ts.cols:
-            avail = ts.cols - (len(left) - len(display_url) + 3) - len(right)
-            if avail > 10:
-                display_url = url[:avail] + "..."
-                left = f"{brand} | {display_url}{extra} "
+        right = f"{dl}{metric} | Quit (q) "
         width = max(1, ts.cols - 1)  # avoid last-column autowrap
+
+        def _tab_label(i: int, t: dict, max_label: int) -> str:
+            label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
+            label = re.sub(r"^https?://(www\.)?", "", label).rstrip("/")
+            if max_label <= 1:
+                label = "…"
+            elif len(label) > max_label:
+                label = label[: max_label - 1] + "…"
+            return label
+
+        tab_parts = []
+        tabs = list(self.tabs[:4])
+        if tabs:
+            # size tabs to fill available status bar width
+            fixed = len(brand) + 3 + 3 + len(display_url) + len(extra) + 1 + len(right)
+            avail_for_tabs = width - fixed
+            # per-tab overhead: [n: ... mark X] => "[" + str(i+1) + ":" + mark + " X]"
+            overhead = 0
+            for i, _t in enumerate(tabs):
+                mark = "*" if i == self.active_tab else ""
+                overhead += len(f"[{i+1}:{mark} X]")
+            labels_budget = max(len(tabs), avail_for_tabs - overhead)
+            base = labels_budget // len(tabs)
+            rem = labels_budget % len(tabs)
+            for i, t in enumerate(tabs):
+                mark = "*" if i == self.active_tab else ""
+                max_label = base + (1 if i < rem else 0)
+                label = _tab_label(i, t, max_label)
+                tab_parts.append(f"[{i+1}:{label}{mark} X]")
+            tabs_str = "".join(tab_parts)
+            left = f"{brand} | {tabs_str} | {display_url}{extra} "
+            # if still too wide (small terminal), shrink URL then labels minimally
+            if len(left) + len(right) > width:
+                avail = width - (len(brand) + 3 + len(tabs_str) + 3 + 3 + len(extra) + 1 + len(right))
+                if avail > 10:
+                    display_url = url[:avail] + "..."
+                    left = f"{brand} | {tabs_str} | {display_url}{extra} "
+            if len(left) + len(right) > width:
+                # fall back to compact tabs
+                tab_parts = []
+                for i, t in enumerate(tabs):
+                    mark = "*" if i == self.active_tab else ""
+                    label = _tab_label(i, t, 10)
+                    tab_parts.append(f"[{i+1}:{label}{mark} X]")
+                tabs_str = "".join(tab_parts)
+                left = f"{brand} | {tabs_str} | {display_url}{extra} "
+                if len(left) + len(right) > width:
+                    avail = width - (len(brand) + 3 + len(tabs_str) + 3 + 3 + len(extra) + 1 + len(right))
+                    if avail > 10:
+                        display_url = url[:avail] + "..."
+                    else:
+                        display_url = ""
+                    left = f"{brand} | {tabs_str} | {display_url}{extra} " if display_url or extra else f"{brand} | {tabs_str} "
+        else:
+            tabs_str = ""
+            left = f"{brand} | {display_url}{extra} "
+            if len(left) + len(right) > width:
+                avail = width - (len(brand) + 3 + 3 + len(extra) + 1 + len(right))
+                if avail > 10:
+                    display_url = url[:avail] + "..."
+                else:
+                    display_url = ""
+                left = f"{brand} | {display_url}{extra} " if display_url or extra else f"{brand} | "
+
         space = width - len(left) - len(right)
         if space >= 0:
             msg = left + (" " * space) + right
@@ -1124,7 +1174,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         else:
             self._status_url_range = None
         idx = msg.find("DL videos:")
-        self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
+        if idx >= 0 and status_msg.startswith("DL videos:"):
+            self._status_yt_range = (idx + 1, idx + len(status_msg))
+        else:
+            self._status_yt_range = None
         quit_label = "Quit (q)"
         qidx = msg.find(quit_label)
         self._status_quit_range = (qidx + 1, qidx + len(quit_label)) if qidx >= 0 else None
@@ -1132,15 +1185,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         self._status_tab_close_ranges = []
         if tabs_str:
             search_from = 0
-            for i, t in enumerate(self.tabs[:4]):
-                # find this tab's rendered part
-                # rebuild part label same way
-                label = str(t.get("title") or t.get("url") or f"Tab {i+1}")
-                label = re.sub(r"^https?://(www\.)?", "", label).rstrip("/")
-                if len(label) > 10:
-                    label = label[:9] + "…"
-                mark = "*" if i == self.active_tab else ""
-                part = f"[{i+1}:{label}{mark} X]"
+            for i, part in enumerate(tab_parts):
                 idxp = msg.find(part, search_from)
                 if idxp >= 0:
                     self._status_tab_ranges.append((idxp + 1, idxp + len(part), i))
@@ -1161,6 +1206,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             eidx = msg.find(extra)
             if eidx >= 0:
                 spans.append((eidx, eidx + len(extra), "status", None))
+        if dl and status_msg:
+            didx = msg.find(status_msg)
+            if didx >= 0:
+                spans.append((didx, didx + len(status_msg), "status", None))
         spans.sort()
 
         def _emit_brand(s: str) -> bytes:
