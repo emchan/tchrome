@@ -571,6 +571,17 @@ class CDP:
 # --- Chromium launcher -------------------------------------------------------
 
 def _cleanup_stale_chrome_lock(user_data_dir: str) -> None:
+    # If there's an active reusable browser session, don't kill it.
+    session_pid = None
+    try:
+        sp = os.path.join(user_data_dir, "browser-session.json")
+        with open(sp, "r", encoding="utf-8") as f:
+            sd = json.load(f)
+        if isinstance(sd, dict) and sd.get("pid"):
+            session_pid = int(sd["pid"])
+    except Exception:
+        session_pid = None
+
     lock = os.path.join(user_data_dir, "SingletonLock")
     cookie = os.path.join(user_data_dir, "SingletonCookie")
     sock = os.path.join(user_data_dir, "SingletonSocket")
@@ -590,6 +601,10 @@ def _cleanup_stale_chrome_lock(user_data_dir: str) -> None:
             pid = int(pid_part)
 
     should_kill = False
+    if pid and session_pid and pid == session_pid:
+        # Keep alive: this is the reusable browser session.
+        return
+
     if pid and host:
         try:
             local_host = __import__("socket").gethostname()
@@ -789,6 +804,7 @@ class BrowserApp:
         self._out_q = __import__('queue').Queue()
         self._in_q = __import__('queue').Queue()
         self._worker_error = None
+        self._reused_browser = False
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
         self._last_img: Optional[Image.Image] = None
@@ -886,6 +902,51 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         with open(out, "w", encoding="utf-8") as f:
             f.write(doc)
         return "file://" + out
+    async def _idle_browser_for_reuse(self) -> None:
+        if not self.cdp:
+            return
+        # Close extra page targets, keep one.
+        keep_id = None
+        try:
+            targets = (await self.send("Target.getTargets", {}, timeout=2)).get("targetInfos", [])
+            pages = [t for t in targets if t.get("type") == "page" and t.get("targetId")]
+            if pages:
+                keep_id = pages[0].get("targetId")
+            for t in pages[1:]:
+                try:
+                    await self.send("Target.closeTarget", {"targetId": t["targetId"]}, timeout=2)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # Navigate remaining page to about:blank to release page resources.
+        try:
+            await self.send("Page.navigate", {"url": "about:blank"}, timeout=2)
+        except Exception:
+            pass
+        # JS GC / memory purge.
+        try:
+            await self.send("HeapProfiler.enable", {}, timeout=2)
+        except Exception:
+            pass
+        try:
+            await self.send("HeapProfiler.collectGarbage", {}, timeout=2)
+        except Exception:
+            pass
+        try:
+            await self.send("Memory.forciblyPurgeJavaScriptMemory", {}, timeout=2)
+        except Exception:
+            pass
+        # Clear browser cache but not cookies.
+        try:
+            await self.send("Network.enable", {}, timeout=2)
+        except Exception:
+            pass
+        try:
+            await self.send("Network.clearBrowserCache", {}, timeout=2)
+        except Exception:
+            pass
+
     async def setup_browser(self) -> None:
         import tempfile, urllib.request, urllib.parse
         self._profile_dir = getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
@@ -910,9 +971,49 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "  macOS:         brew install --cask google-chrome\n"
                 "Or download Google Chrome: https://www.google.com/chrome/"
             )
-        tlog(f"launching browser: {chrome} url={self.args.url}")
-        self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._profile_dir, no_sandbox=self.args.no_sandbox)
-        tlog(f"browser devtools: {browser_ws_url}")
+        browser_ws_url = None
+        reused = False
+        sess = self._load_browser_session()
+        if sess and sess.get("ws_url") and sess.get("pid"):
+            try:
+                pid = int(sess["pid"])
+                os.kill(pid, 0)
+                c = CDP(sess["ws_url"])
+                await c.connect()
+                try:
+                    await c.send("Browser.getVersion", {}, timeout=2)
+                finally:
+                    await c.close()
+                browser_ws_url = sess["ws_url"]
+                self.chrome_proc = None
+                self._reused_browser = True
+                self._browser_ws_url = browser_ws_url
+                self._browser_pid = pid
+                reused = True
+                tlog(f"reusing browser devtools: {browser_ws_url} pid={pid}")
+                try:
+                    self._save_browser_session(browser_ws_url, pid)
+                    self._touch_browser_session()
+                except Exception:
+                    pass
+            except Exception:
+                browser_ws_url = None
+                self._reused_browser = False
+                try:
+                    self._clear_browser_session()
+                except Exception:
+                    pass
+        if not browser_ws_url:
+            tlog(f"launching browser: {chrome} url={self.args.url}")
+            self.chrome_proc, browser_ws_url = await launch_chromium(chrome, self.args.url, self._profile_dir, no_sandbox=self.args.no_sandbox)
+            self._reused_browser = False
+            self._browser_ws_url = browser_ws_url
+            self._browser_pid = self.chrome_proc.pid if self.chrome_proc else None
+            try:
+                self._save_browser_session(browser_ws_url, self.chrome_proc.pid if self.chrome_proc else None)
+            except Exception:
+                pass
+            tlog(f"browser devtools: {browser_ws_url}")
 
         # Discover page target via HTTP /json/list endpoint
         u = urllib.parse.urlparse(browser_ws_url)
@@ -978,8 +1079,28 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         })
         nav_url = self._prepare_nav_url(self.args.url)
         self._nav_url = nav_url
-        tlog(f"navigate: {nav_url}")
+        self.url = self.args.url
+        tlog(f"navigate: {nav_url} reused={getattr(self,'_reused_browser',False)}")
         await self.send("Page.navigate", {"url": nav_url})
+        if getattr(self, "_reused_browser", False):
+            async def _re_nav():
+                for delay in (0.5, 1.5, 3.0):
+                    await asyncio.sleep(delay)
+                    if not self.running or not self.cdp:
+                        return
+                    try:
+                        # Only force if still on about:blank
+                        cur = ""
+                        try:
+                            r = await self.send("Runtime.evaluate", {"expression": "location.href", "returnByValue": True}, timeout=2)
+                            cur = str(r.get("result", {}).get("value") or "")
+                        except Exception:
+                            cur = ""
+                        if cur.startswith("about:blank") or not cur:
+                            await self.send("Page.navigate", {"url": nav_url}, timeout=3)
+                    except Exception:
+                        pass
+            asyncio.create_task(_re_nav())
         self._screencast = False
         try:
             await self.send("Page.startScreencast", {
@@ -1021,12 +1142,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.url = self.args.url
                 else:
                     self.url = url
-                if not self._history or self._history[-1] != self.url:
-                    self._history.append(self.url)
-                    if len(self._history) > 100:
-                        self._history = self._history[-100:]
-                self._save_state()
-                asyncio.create_task(self._record_history_entry())
+                if (self.url or "").startswith("about:blank"):
+                    # Don't persist idle/blank page as last visited URL.
+                    pass
+                else:
+                    if not self._history or self._history[-1] != self.url:
+                        self._history.append(self.url)
+                        if len(self._history) > 100:
+                            self._history = self._history[-100:]
+                    self._save_state()
+                    asyncio.create_task(self._record_history_entry())
         elif method == "Runtime.executionContextCreated":
             pass
         elif method == "Page.loadEventFired":
@@ -1975,6 +2100,101 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
     def _chrome_profile_base(self) -> str:
         return getattr(self, "_profile_dir", None) or getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
 
+    def _browser_session_path(self) -> str:
+        return os.path.join(self._chrome_profile_base(), "browser-session.json")
+
+    def _load_browser_session(self) -> Optional[dict]:
+        p = self._browser_session_path()
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else None
+        except Exception:
+            return None
+
+    def _save_browser_session(self, ws_url: str, pid: Optional[int]) -> None:
+        p = self._browser_session_path()
+        d = {
+            "pid": pid,
+            "ws_url": ws_url,
+            "profile_dir": self._chrome_profile_base(),
+            "created_at": time.time(),
+            "last_used": time.time(),
+        }
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except Exception:
+            pass
+
+    def _touch_browser_session(self) -> None:
+        d = self._load_browser_session() or {}
+        if not d:
+            return
+        d["last_used"] = time.time()
+        p = self._browser_session_path()
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except Exception:
+            pass
+
+    def _clear_browser_session(self) -> None:
+        try:
+            os.unlink(self._browser_session_path())
+        except Exception:
+            pass
+
+    def _spawn_browser_reaper(self, pid: int, ws_url: str, session_path: str, delay: int = 300) -> None:
+        code = r'''
+import json, os, time, sys
+pid=int(sys.argv[1]); delay=int(sys.argv[2]); session_path=sys.argv[3]; ws_url=sys.argv[4]
+time.sleep(delay)
+try:
+    with open(session_path,'r',encoding='utf-8') as f:
+        d=json.load(f)
+except Exception:
+    d={}
+if not isinstance(d, dict):
+    d={}
+# if session changed, don't kill
+if d.get('pid') != pid or d.get('ws_url') != ws_url:
+    sys.exit(0)
+# if recently used, don't kill
+try:
+    lu=float(d.get('last_used') or d.get('created_at') or 0)
+except Exception:
+    lu=0
+if time.time() - lu < delay - 5:
+    sys.exit(0)
+try:
+    os.kill(pid, 15)
+except Exception:
+    pass
+time.sleep(1)
+try:
+    os.kill(pid, 0)
+    os.kill(pid, 9)
+except Exception:
+    pass
+try:
+    if os.path.exists(session_path):
+        with open(session_path,'r',encoding='utf-8') as f:
+            d2=json.load(f)
+        if isinstance(d2, dict) and d2.get('pid') == pid:
+            os.unlink(session_path)
+except Exception:
+    pass
+'''
+        try:
+            subprocess.Popen(
+                [sys.executable, "-c", code, str(int(pid)), str(int(delay)), str(session_path), str(ws_url)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except Exception:
+            pass
+
     def _read_bookmarks(self) -> list[dict]:
         import glob
         base = self._chrome_profile_base()
@@ -2598,21 +2818,36 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self.active_tab = 0
         if 0 <= self.active_tab < len(self.tabs):
             tab = self.tabs[self.active_tab]
-            tab["url"] = self.url
-            tab["title"] = self.title or self.url
-            # keep saved scroll if known
-            sp = self._scroll_positions.get(self.url)
-            if sp:
-                tab["scroll"] = {"x": sp[0], "y": sp[1], "sig": sp[2]}
+            # Don't overwrite real tab with idle about:blank.
+            if not (self.url or "").startswith("about:blank"):
+                tab["url"] = self.url
+                tab["title"] = self.title or self.url
+                sp = self._scroll_positions.get(self.url)
+                if sp:
+                    tab["scroll"] = {"x": sp[0], "y": sp[1], "sig": sp[2]}
 
     def _save_state(self) -> None:
         try:
             self._sync_active_tab_state()
             os.makedirs(os.path.dirname(self._state_path()), exist_ok=True)
+            last_url = self.url
+            if (last_url or "").startswith("about:blank"):
+                # Preserve previous real URL when idling browser.
+                try:
+                    with open(self._state_path(), "r", encoding="utf-8") as f:
+                        old = json.load(f)
+                    if isinstance(old, dict) and old.get("last_url") and not str(old.get("last_url")).startswith("about:blank"):
+                        last_url = old["last_url"]
+                except Exception:
+                    pass
+            tabs = []
+            for t in self.tabs[:4]:
+                u = t.get("url", "")
+                tabs.append({"url": u, "title": t.get("title",""), "scroll": t.get("scroll")})
             data = {
-                "last_url": self.url,
+                "last_url": last_url,
                 "active_tab": self.active_tab,
-                "tabs": [{"url": t.get("url",""), "title": t.get("title",""), "scroll": t.get("scroll")} for t in self.tabs[:4]],
+                "tabs": tabs,
             }
             with open(self._state_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f)
@@ -3663,7 +3898,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 except Exception:
                     pass
 
-            # Cleanup browser resources.
+            # Cleanup browser resources. Keep Chrome alive briefly for fast restart.
+            ws_url = getattr(self, "_browser_ws_url", None)
+            pid = getattr(self, "_browser_pid", None) or (self.chrome_proc.pid if self.chrome_proc else None)
+            keep_alive = bool(ws_url and pid)
+            if keep_alive:
+                try:
+                    await asyncio.wait_for(self._idle_browser_for_reuse(), timeout=5)
+                except Exception:
+                    pass
             try:
                 if self.cdp:
                     try:
@@ -3673,17 +3916,29 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             except Exception:
                 pass
             try:
-                if self.chrome_proc:
-                    self.chrome_proc.terminate()
+                if keep_alive:
                     try:
-                        self.chrome_proc.wait(timeout=0.2)
+                        self._save_browser_session(ws_url, pid)
+                        self._touch_browser_session()
                     except Exception:
+                        pass
+                    self._spawn_browser_reaper(int(pid), str(ws_url), self._browser_session_path(), delay=300)
+                else:
+                    if self.chrome_proc:
+                        self.chrome_proc.terminate()
                         try:
-                            self.chrome_proc.kill()
+                            self.chrome_proc.wait(timeout=0.2)
                         except Exception:
-                            pass
+                            try:
+                                self.chrome_proc.kill()
+                            except Exception:
+                                pass
             except Exception:
-                pass
+                try:
+                    if self.chrome_proc and not keep_alive:
+                        self.chrome_proc.terminate()
+                except Exception:
+                    pass
 
             if getattr(self, "_gui_thread_mode", False):
                 # Signal GUI thread to exit.
