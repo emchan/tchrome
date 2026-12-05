@@ -567,7 +567,102 @@ class CDP:
 
 # --- Chromium launcher -------------------------------------------------------
 
+def _cleanup_stale_chrome_lock(user_data_dir: str) -> None:
+    lock = os.path.join(user_data_dir, "SingletonLock")
+    cookie = os.path.join(user_data_dir, "SingletonCookie")
+    sock = os.path.join(user_data_dir, "SingletonSocket")
+    target = None
+    if os.path.islink(lock):
+        try:
+            target = os.readlink(lock)
+        except Exception:
+            target = None
+    # target format is usually "hostname-pid"
+    pid = None
+    host = None
+    if target and "-" in target:
+        host_part, pid_part = target.rsplit("-", 1)
+        if pid_part.isdigit():
+            host = host_part
+            pid = int(pid_part)
+
+    should_kill = False
+    if pid and host:
+        try:
+            local_host = __import__("socket").gethostname()
+        except Exception:
+            local_host = ""
+        if host == local_host:
+            cmdline = ""
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+            except Exception:
+                cmdline = ""
+            # Only kill if it looks like a browser using this profile dir.
+            if cmdline and user_data_dir in cmdline and ("chrome" in cmdline.lower() or "chromium" in cmdline.lower()):
+                should_kill = True
+            elif not cmdline:
+                # Process not running; stale lock.
+                should_kill = False
+    if should_kill and pid:
+        try:
+            tlog(f"killing stale chrome pid={pid} for profile {user_data_dir}")
+            os.kill(pid, 15)
+        except Exception:
+            pass
+        # give it a moment
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except Exception:
+                pid = None
+                break
+            time.sleep(0.1)
+        if pid:
+            try:
+                os.kill(pid, 9)
+            except Exception:
+                pass
+
+    # Remove stale singleton files only when safe.
+    stale = False
+    if pid is None:
+        stale = True
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except Exception:
+            alive = False
+        stale = (not alive)
+    if stale or should_kill:
+        for p in (lock, cookie, sock):
+            try:
+                if os.path.lexists(p):
+                    os.unlink(p)
+            except Exception:
+                pass
+        sock_target = None
+        if isinstance(target, str) and target.startswith("/tmp/"):
+            sock_target = target
+        if os.path.islink(sock):
+            try:
+                st = os.readlink(sock)
+                if st.startswith("/tmp/"):
+                    sock_target = st
+            except Exception:
+                pass
+        if sock_target and os.path.exists(sock_target):
+            try:
+                os.unlink(sock_target)
+            except Exception:
+                pass
+
+
 async def launch_chromium(chrome: str, url: str, user_data_dir: str, no_sandbox: bool = False) -> tuple[subprocess.Popen, str]:
+    _cleanup_stale_chrome_lock(user_data_dir)
     args = [
         chrome,
         "--headless=new",
@@ -684,6 +779,7 @@ class BrowserApp:
         self._content_rect = (0, 0, 800, 600)  # x_off, y_off, w, h within img area
         self.status_rows = 0 if args.no_status else 1
         self.running = True
+        self._shutdown: Optional[asyncio.Event] = None  # created in run() for loop compatibility
         self.frame_lock = asyncio.Lock()
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
@@ -1713,7 +1809,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._draw_menu()
                 return
             if choice == "Quit (q/Q)":
-                self.running = False
+                self._request_quit()
                 return
             if choice == "Close":
                 self._close_menu()
@@ -2292,7 +2388,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self._cycle_retro_mode()
                     self._draw_menu()
                 elif choice == "Quit (q/Q)":
-                    self.running = False
+                    self._request_quit()
                 elif choice == "Close":
                     self._close_menu()
                 else:
@@ -2471,7 +2567,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._save_state()
             except Exception:
                 pass
-            await asyncio.sleep(2)
+            try:
+                await asyncio.wait_for(self._shutdown.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
 
     async def detect_videos(self) -> list[str]:
         """Detect video URLs on the current page that yt-dlp may be able to download."""
@@ -2599,7 +2698,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 qr = getattr(self, "_status_quit_range", None)
                 if qr and qr[0] <= col <= qr[1]:
                     tlog("quit via status bar click")
-                    self.running = False
+                    self._request_quit()
                     return
                 ur = getattr(self, "_status_url_range", None)
                 if ur and ur[0] <= col <= ur[1]:
@@ -2658,6 +2757,14 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "button": btn_name, "buttons": 0, "clickCount": 1,
             })
 
+    def _request_quit(self) -> None:
+        self.running = False
+        try:
+            if self._shutdown is not None:
+                self._shutdown.set()
+        except Exception:
+            pass
+
     async def _debug_quit(self) -> None:
         import threading
         import traceback
@@ -2708,7 +2815,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             sys.stderr.flush()
         except Exception:
             pass
-        self.running = False
+        self._request_quit()
 
     async def _is_editing_text(self) -> bool:
         if not self.cdp:
@@ -2752,7 +2859,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         if key == "\x11":  # Ctrl-Q
             tlog("quit via Ctrl-Q")
-            self.running = False
+            self._request_quit()
             return
         if self._menu:
             await self._handle_menu_key(key)
@@ -2763,7 +2870,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
         if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
-                self.running = False
+                self._request_quit()
                 return
             if key == "Q":
                 await self._debug_quit()
@@ -3092,6 +3199,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     await asyncio.wait_for(sig_q.get(), timeout=1.0)
                 except asyncio.TimeoutError:
                     pass
+            if not self.running:
+                break
             self.term.refresh_size()
             self.term.request_pixel_size()
             self.compute_layout()
@@ -3103,7 +3212,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def _status_tick_loop(self) -> None:
         while self.running:
-            await asyncio.sleep(1)
+            try:
+                await asyncio.wait_for(self._shutdown.wait(), timeout=1)
+            except asyncio.TimeoutError:
+                pass
+            if not self.running:
+                break
             if self.status_rows > 0 and not self._menu:
                 try:
                     self._refresh_status()
@@ -3111,7 +3225,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     pass
 
     async def _video_detect_loop(self) -> None:
-        await asyncio.sleep(2)
+        try:
+            await asyncio.wait_for(self._shutdown.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
         while self.running:
             try:
                 await self.detect_videos()
@@ -3121,7 +3238,10 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.term.write(bytes(out))
             except Exception:
                 pass
-            await asyncio.sleep(5)
+            try:
+                await asyncio.wait_for(self._shutdown.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
 
     async def _export_cookies_file(self, urls: list[str]) -> Optional[str]:
         if not self.cdp:
@@ -3394,6 +3514,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def run(self) -> None:
         tlog(f"run start url={self.args.url}")
+        self._shutdown = asyncio.Event()
         self._ensure_tabs()
         enc = getattr(self.args, "sixel_encoder", "auto")
         has_libsixel = libsixel_available()
@@ -3444,6 +3565,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             time.sleep(1.5)
         self.term.enter()
         input_task = asyncio.create_task(self._input_loop())
+        run_error: Optional[BaseException] = None
         try:
             for _ in range(10):
                 if self.term._sixel_supported is not None:
@@ -3465,33 +3587,64 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         await self._apply_layout_change()
             asyncio.create_task(_late_apply())
             await asyncio.gather(input_task, self._resize_loop(), self._video_detect_loop(), self._scroll_save_loop(), self._status_tick_loop())
+        except BaseException as e:
+            run_error = e
         finally:
             if not input_task.done():
                 input_task.cancel()
+            # Save state and restore terminal first so quit appears instant.
+            try:
+                self._save_state()
+            except Exception:
+                pass
+            try:
+                self.term.leave()
+            except Exception:
+                pass
+            if self._exit_message:
+                try:
+                    sys.stderr.write(self._exit_message)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            if run_error is not None:
+                try:
+                    traceback.print_exception(type(run_error), run_error, run_error.__traceback__)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+            # Cleanup after terminal restore (non-blocking where possible).
             try:
                 if self.cdp:
-                    await self.cdp.close()
+                    try:
+                        await asyncio.wait_for(self.cdp.close(), timeout=0.5)
+                    except Exception:
+                        pass
             except Exception:
                 pass
             try:
                 if self.chrome_proc:
                     self.chrome_proc.terminate()
                     try:
-                        self.chrome_proc.wait(timeout=3)
+                        # don't block long after terminal is restored
+                        self.chrome_proc.wait(timeout=0.2)
                     except Exception:
-                        self.chrome_proc.kill()
+                        try:
+                            self.chrome_proc.kill()
+                        except Exception:
+                            pass
             except Exception:
                 pass
-            try:
-                self._save_state()
-            except Exception:
-                pass
-            self.term.leave()
-            if self._exit_message:
-                sys.stderr.write(self._exit_message)
-                sys.stderr.flush()
             # cleanup tmpdir
             # Profile persisted in configured profile directory
+        if run_error is not None:
+            raise run_error
 
 
 def parse_cell_size(s: str) -> tuple[int, int]:
