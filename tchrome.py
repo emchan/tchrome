@@ -1259,7 +1259,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
+        return ["Go to URL... (o)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -1278,6 +1278,24 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._draw_status(out)
             self.term.write(bytes(out))
 
+    def _help_lines(self) -> list[str]:
+        return [
+            "q quit   Q debug-quit   Ctrl-L refresh",
+            "j/k scroll  Space/b page  g/G top/bottom",
+            "o open URL  r reload  / find  n next",
+            "[ back  ] forward  ? help  h history",
+            "t new tab  x close tab  1-4 switch tab",
+            "a add bookmark  Ctrl-B bookmarks  d download",
+            "c cycle color  Click brand: menu  Click URL: open",
+        ]
+
+    async def _open_help(self) -> None:
+        # Close any existing menu before showing help.
+        if self._menu:
+            self._close_menu()
+        self._menu = {"mode": "help", "selected": 0, "items": [], "input": ""}
+        self._draw_menu()
+
     def _menu_lines(self) -> list[str]:
         menu = self._menu
         if not menu:
@@ -1286,6 +1304,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return [f"Go to: {menu.get('input','')}", "Enter=go  Esc=cancel"]
         if menu["mode"] == "find":
             return [f"Find: {menu.get('input','')}", "Enter=find  Esc=cancel"]
+        if menu["mode"] == "help":
+            return ["Help (Esc/Enter close)"] + self._help_lines()
         if menu["mode"] == "history":
             items = menu.get("items", [])
             title = menu.get("title", "History")
@@ -1334,7 +1354,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         mode = menu.get("mode", "main")
         if key == "\x1b":
-            if mode in ("main", "find"):
+            if mode in ("main", "find", "help"):
                 self._close_menu()
             else:
                 menu["mode"] = "main"
@@ -1388,6 +1408,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._draw_menu()
             return
 
+        if mode == "help":
+            if key in ("\r", "\n", "q", "?", "\x1b"):
+                self._close_menu()
+            return
+
         if mode == "history":
             items = menu.get("items", [])
             if key == "\x1b[A":
@@ -1432,8 +1457,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             sel = menu.get("selected", 0)
             choice = items[sel] if 0 <= sel < len(items) else ""
             if choice == "Go to URL... (o)":
-                menu["mode"] = "url"
-                menu["input"] = self.url
+                self._close_menu()
+                self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                 self._draw_menu()
                 return
             if choice == "Back (Backspace)":
@@ -1446,10 +1471,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
             if choice == "Bookmarks (Ctrl-B)":
                 items = await self._get_bookmark_items()
-                menu["mode"] = "history"
-                menu["title"] = "Bookmarks"
-                menu["items"] = items
-                menu["selected"] = 0
+                self._close_menu()
+                self._menu = {"mode": "history", "title": "Bookmarks", "selected": 0, "items": items, "input": ""}
                 self._draw_menu()
                 return
             if choice == "Add Bookmark (a)":
@@ -1458,11 +1481,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 return
             if choice == "History (h)":
                 items = await self._get_browser_history_items()
-                menu["mode"] = "history"
-                menu["title"] = "History"
-                menu["items"] = items
-                menu["selected"] = 0
+                self._close_menu()
+                self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                 self._draw_menu()
+                return
+            if choice == "Help (?)":
+                await self._open_help()
                 return
             if choice == "Cycle Color Mode (c)":
                 self._cycle_retro_mode()
@@ -1845,8 +1869,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 menu["selected"] = item_idx
                 choice = items[item_idx]
                 if choice == "Go to URL... (o)":
-                    menu["mode"] = "url"
-                    menu["input"] = self.url
+                    self._close_menu()
+                    self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                     self._draw_menu()
                 elif choice == "Back (Backspace)":
                     self._close_menu()
@@ -1856,21 +1880,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     await self._nav_back_forward("forward")
                 elif choice == "Bookmarks (Ctrl-B)":
                     items = await self._get_bookmark_items()
-                    menu["mode"] = "history"
-                    menu["title"] = "Bookmarks"
-                    menu["items"] = items
-                    menu["selected"] = 0
+                    self._close_menu()
+                    self._menu = {"mode": "history", "title": "Bookmarks", "selected": 0, "items": items, "input": ""}
                     self._draw_menu()
                 elif choice == "Add Bookmark (a)":
                     self._close_menu()
                     await self._add_bookmark()
                 elif choice == "History (h)":
                     items = await self._get_browser_history_items()
-                    menu["mode"] = "history"
-                    menu["title"] = "History"
-                    menu["items"] = items
-                    menu["selected"] = 0
+                    self._close_menu()
+                    self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                     self._draw_menu()
+                elif choice == "Help (?)":
+                    await self._open_help()
                 elif choice == "Cycle Color Mode (c)":
                     self._cycle_retro_mode()
                     self._draw_menu()
@@ -2171,7 +2193,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     return
                 ur = getattr(self, "_status_url_range", None)
                 if ur and ur[0] <= col <= ur[1]:
-                    self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
+                    if self._menu:
+                        self._close_menu()
+                    self._menu = {"mode": "url", "selected": 0, "items": [], "input": self.url}
                     self._draw_menu()
                     return
                 yr = getattr(self, "_status_yt_range", None)
@@ -2324,7 +2348,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "[", "]", "Q", "h", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
                 self.running = False
                 return
@@ -2334,8 +2358,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             if key == "c":
                 self._cycle_retro_mode()
                 return
+            if key == "?":
+                await self._open_help()
+                return
             if key == "h":
                 items = await self._get_browser_history_items()
+                if self._menu:
+                    self._close_menu()
                 self._menu = {"mode": "history", "title": "History", "selected": 0, "items": items, "input": ""}
                 self._draw_menu()
                 return
@@ -2357,6 +2386,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     await self._open_find_prompt()
                 return
             if key == "o":
+                if self._menu:
+                    self._close_menu()
                 self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                 self._draw_menu()
                 return
