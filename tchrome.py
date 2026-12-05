@@ -27,6 +27,7 @@ import sys
 import tempfile
 import termios
 import time
+import traceback
 import tty
 import threading
 import queue
@@ -979,6 +980,117 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         except Exception:
             pass
 
+    async def _resolve_page_ws_url(self, json_url: str, browser_ws_url: str) -> Optional[str]:
+        import urllib.request, urllib.parse, json as _json
+        u = urllib.parse.urlparse(browser_ws_url)
+        page_ws_url = None
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(json_url, timeout=2) as resp:
+                    targets = _json.loads(resp.read().decode("utf-8"))
+                for t in targets:
+                    if t.get("type") == "page":
+                        page_ws_url = t.get("webSocketDebuggerUrl")
+                        break
+                if page_ws_url:
+                    return page_ws_url
+            except Exception:
+                pass
+            await asyncio.sleep(0.1)
+
+        # Fallback: create a target via browser endpoint
+        try:
+            browser_cdp = CDP(browser_ws_url)
+            await browser_cdp.connect()
+            try:
+                created = await browser_cdp.send("Target.createTarget", {"url": "about:blank"})
+                target_id = created.get("targetId")
+                with urllib.request.urlopen(json_url, timeout=2) as resp:
+                    targets = _json.loads(resp.read().decode("utf-8"))
+                for t in targets:
+                    if t.get("id") == target_id:
+                        page_ws_url = t.get("webSocketDebuggerUrl")
+                        break
+                if not page_ws_url and target_id:
+                    page_ws_url = f"ws://{u.hostname}:{u.port}/devtools/page/{target_id}"
+            finally:
+                await browser_cdp.close()
+        except Exception as e:
+            tlog(f"resolve page target failed: {e}")
+        return page_ws_url
+
+    async def _recover_cdp_page(self, reason: str) -> bool:
+        """Try to recover when page target is gone / not attached."""
+        json_url = getattr(self, "_browser_json_url", None)
+        browser_ws_url = getattr(self, "_browser_ws_url", None)
+        pid = getattr(self, "_browser_pid", None) or (self.chrome_proc.pid if getattr(self, "chrome_proc", None) else None)
+        if pid:
+            try:
+                os.kill(int(pid), 0)
+            except Exception:
+                self.status_msg = f"CDP: browser process died ({reason})"
+                self._refresh_status()
+                tlog(f"cdp recovery: browser pid dead pid={pid} reason={reason}")
+                return False
+        if not json_url or not browser_ws_url:
+            self.status_msg = f"CDP: {reason}"
+            self._refresh_status()
+            return False
+        tlog(f"cdp recovery: {reason}")
+        self.status_msg = f"CDP: recovering ({reason})"
+        self._refresh_status()
+        try:
+            page_ws_url = await self._resolve_page_ws_url(json_url, browser_ws_url)
+            if not page_ws_url:
+                self.status_msg = f"CDP: no page target ({reason})"
+                self._refresh_status()
+                return False
+            try:
+                if self.cdp:
+                    await self.cdp.close()
+            except Exception:
+                pass
+            self.cdp = CDP(page_ws_url)
+            await self.cdp.connect()
+            self.session_id = None
+            tlog(f"cdp recovered: {page_ws_url}")
+            self.cdp.on_event(self._on_cdp_event)
+            await self.send("Page.enable")
+            await self.send("Runtime.enable")
+            try:
+                await self.send("Network.enable")
+            except Exception:
+                pass
+            try:
+                await self.send("Page.bringToFront")
+            except Exception:
+                pass
+            self.compute_layout()
+            try:
+                await self.send("Emulation.setDeviceMetricsOverride", {
+                    "width": self.viewport_w,
+                    "height": self.viewport_h,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                    "screenWidth": self.viewport_w,
+                    "screenHeight": self.viewport_h,
+                })
+            except Exception:
+                pass
+            # restore current URL
+            nav = getattr(self, "url", None) or getattr(self, "_nav_url", None) or self.args.url
+            nav_url = self._prepare_nav_url(nav)
+            self._nav_url = nav_url
+            await self.send("Page.navigate", {"url": nav_url})
+            self.status_msg = f"CDP: recovered ({reason})"
+            self._refresh_status()
+            return True
+        except Exception as e:
+            tlog(f"cdp recovery failed: {e}")
+            self.status_msg = f"CDP: recovery failed"
+            self._refresh_status()
+            return False
+
     async def setup_browser(self) -> None:
         import tempfile, urllib.request, urllib.parse
         self._profile_dir = getattr(self.args, "profile_dir", None) or os.path.expanduser("~/.tchrome")
@@ -1050,43 +1162,19 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         # Discover page target via HTTP /json/list endpoint
         u = urllib.parse.urlparse(browser_ws_url)
         json_url = f"http://{u.hostname}:{u.port}/json/list"
-        page_ws_url = None
-        for _ in range(50):
-            try:
-                with urllib.request.urlopen(json_url, timeout=2) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                for t in targets:
-                    if t.get("type") == "page":
-                        page_ws_url = t.get("webSocketDebuggerUrl")
-                        break
-                if page_ws_url:
-                    break
-            except Exception:
-                pass
-            await asyncio.sleep(0.1)
+        self._browser_json_url = json_url
+        self._browser_ws_url = browser_ws_url
+        page_ws_url = await self._resolve_page_ws_url(json_url, browser_ws_url)
 
         if not page_ws_url:
-            # Fallback: create a target via browser endpoint
-            browser_cdp = CDP(browser_ws_url)
-            await browser_cdp.connect()
-            try:
-                created = await browser_cdp.send("Target.createTarget", {"url": "about:blank"})
-                target_id = created["targetId"]
-                with urllib.request.urlopen(json_url, timeout=2) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                for t in targets:
-                    if t.get("id") == target_id:
-                        page_ws_url = t.get("webSocketDebuggerUrl")
-            finally:
-                await browser_cdp.close()
-
-        if not page_ws_url:
+            self.status_msg = "CDP: failed to attach page"
+            self._refresh_status()
             raise RuntimeError("Could not find page webSocketDebuggerUrl")
 
         self.cdp = CDP(page_ws_url)
         await self.cdp.connect()
         self.session_id = None
-        tlog(f"cdp connected: {page_ws_url}")
+        tlog(f"cdp page connected: {page_ws_url}")
 
         async def send(method, params=None, timeout=None):
             return await self.cdp.send(method, params, timeout=timeout)
@@ -1134,7 +1222,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         pass
             asyncio.create_task(_re_nav())
         self._screencast = False
-        try:
+        async def _start_screencast():
             await self.send("Page.startScreencast", {
                 "format": "jpeg",
                 "quality": self.args.quality,
@@ -1142,12 +1230,30 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 "maxHeight": self.viewport_h,
                 "everyNthFrame": 1,
             })
+        try:
+            await _start_screencast()
             self._screencast = True
             tlog("screencast started")
         except Exception as e:
-            sys.stderr.write(f"Screencast unavailable ({e}), falling back to screenshot polling\n")
+            err = str(e)
+            if "Not attached to an active page" in err or "not attached" in err.lower():
+                self.status_msg = "CDP: not attached (retrying)"
+                self._refresh_status()
+                recovered = await self._recover_cdp_page("not attached")
+                if recovered:
+                    try:
+                        await _start_screencast()
+                        self._screencast = True
+                        tlog("screencast started after recovery")
+                        return
+                    except Exception as e2:
+                        err = str(e2)
+                        e = e2
+            sys.stderr.write(f"Screencast unavailable ({err}), falling back to screenshot polling\n")
             sys.stderr.flush()
-            tlog(f"screencast unavailable, screenshot fallback: {e}")
+            tlog(f"screencast unavailable, screenshot fallback: {err}")
+            self.status_msg = "CDP: screencast unavailable, using screenshots"
+            self._refresh_status()
             asyncio.create_task(self._screenshot_loop())
 
     async def _on_cdp_event(self, msg: dict) -> None:
@@ -1262,6 +1368,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
 
     async def _screenshot_loop(self) -> None:
         """Fallback when Page.startScreencast is unavailable."""
+        attach_errs = 0
+        timeouts = 0
         while self.running and self.cdp:
             try:
                 r = await self.send("Page.captureScreenshot", {
@@ -1271,15 +1379,46 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 data = r.get("data")
                 if data:
                     await asyncio.wait_for(self._handle_frame(data), timeout=20)
+                attach_errs = 0
+                timeouts = 0
             except asyncio.TimeoutError:
+                timeouts += 1
                 tlog("screenshot/frame timeout")
                 sys.stderr.write("screenshot/frame timeout\n")
                 sys.stderr.flush()
-                await asyncio.sleep(0.5)
+                self.status_msg = f"CDP: screenshot timeout ({timeouts})"
+                self._refresh_status()
+                if timeouts >= 2:
+                    ok = await self._recover_cdp_page("screenshot timeout")
+                    if ok:
+                        timeouts = 0
+                        attach_errs = 0
+                    else:
+                        await asyncio.sleep(0.5)
+                else:
+                    await asyncio.sleep(0.5)
             except Exception as e:
+                err = str(e)
                 sys.stderr.write(f"screenshot err: {e}\n")
                 sys.stderr.flush()
-                await asyncio.sleep(0.5)
+                tlog(f"screenshot err: {e}")
+                if "Not attached to an active page" in err or "not attached" in err.lower():
+                    attach_errs += 1
+                    self.status_msg = f"CDP: not attached ({attach_errs})"
+                    self._refresh_status()
+                    ok = await self._recover_cdp_page("not attached")
+                    if not ok:
+                        await asyncio.sleep(0.5)
+                elif "WebSocket" in err or "Connection" in err or "closed" in err.lower():
+                    self.status_msg = "CDP: disconnected"
+                    self._refresh_status()
+                    ok = await self._recover_cdp_page("disconnected")
+                    if not ok:
+                        await asyncio.sleep(0.5)
+                else:
+                    self.status_msg = f"CDP: error ({err[:60]})"
+                    self._refresh_status()
+                    await asyncio.sleep(0.5)
             await asyncio.sleep(0.1)
 
     def _record_xfer(self, nbytes: int) -> None:
@@ -2223,9 +2362,14 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             pass
 
     def _spawn_browser_reaper(self, pid: int, ws_url: str, session_path: str, delay: int = 30) -> None:
+        tty_path = ""
+        try:
+            tty_path = os.ttyname(sys.stdout.fileno())
+        except Exception:
+            tty_path = ""
         code = r'''
 import json, os, time, sys
-pid=int(sys.argv[1]); delay=int(sys.argv[2]); session_path=sys.argv[3]; ws_url=sys.argv[4]
+pid=int(sys.argv[1]); delay=int(sys.argv[2]); session_path=sys.argv[3]; ws_url=sys.argv[4]; tty_path=sys.argv[5] if len(sys.argv) > 5 else ""
 log_path=os.path.join(os.path.dirname(session_path), "tchrome.log")
 def log(msg):
     try:
@@ -2233,8 +2377,17 @@ def log(msg):
             f.write(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + msg + '\n')
     except Exception:
         pass
+def print_tty(msg):
+    if not tty_path:
+        return
+    try:
+        with open(tty_path,'w',encoding='utf-8',errors='replace') as f:
+            f.write(msg + '\n')
+    except Exception:
+        pass
 log(f"reaper: scheduled pid={pid} delay={delay}s")
 time.sleep(delay)
+checked_at = time.time()
 try:
     with open(session_path,'r',encoding='utf-8') as f:
         d=json.load(f)
@@ -2268,12 +2421,13 @@ except Exception:
 if time.time() - lu < delay - 5:
     log(f"reaper: skip pid={pid} (session recently used)")
     sys.exit(0)
-log(f"reaper: terminating pid={pid}")
+log(f"reaper: terminating tchrome browser backend pid={pid}")
 try:
     os.kill(pid, 15)
 except Exception as e:
     log(f"reaper: term failed pid={pid} err={e}")
 time.sleep(1)
+elapsed = time.time() - checked_at
 try:
     os.kill(pid, 0)
     alive = True
@@ -2282,11 +2436,17 @@ except Exception:
 if alive:
     try:
         os.kill(pid, 9)
-        log(f"reaper: killed -9 pid={pid}")
+        msg = f"reaper: tchrome browser backend exited after SIGKILL pid={pid} elapsed_since_liveness_check={elapsed:.1f}s"
+        log(msg)
+        print_tty(msg)
     except Exception as e:
-        log(f"reaper: kill -9 failed pid={pid} err={e}")
+        msg = f"reaper: kill -9 failed pid={pid} err={e} elapsed_since_liveness_check={elapsed:.1f}s"
+        log(msg)
+        print_tty(msg)
 else:
-    log(f"reaper: exited after term pid={pid}")
+    msg = f"reaper: tchrome browser backend exited after SIGTERM pid={pid} elapsed_since_liveness_check={elapsed:.1f}s"
+    log(msg)
+    print_tty(msg)
 try:
     if os.path.exists(session_path):
         with open(session_path,'r',encoding='utf-8') as f:
@@ -2299,7 +2459,7 @@ except Exception:
 '''
         try:
             subprocess.Popen(
-                [sys.executable, "-c", code, str(int(pid)), str(int(delay)), str(session_path), str(ws_url)],
+                [sys.executable, "-c", code, str(int(pid)), str(int(delay)), str(session_path), str(ws_url), str(tty_path)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
         except Exception:
@@ -4427,7 +4587,12 @@ def main() -> None:
             asyncio.run(app.run())
         except BaseException as e:
             app._worker_error = e
+            import traceback as _tb
             tlog(f"worker error: {e}")
+            try:
+                tlog("worker traceback:\n" + "".join(_tb.format_exception(type(e), e, e.__traceback__)))
+            except Exception:
+                pass
         finally:
             app._startup_animation_active = False
             try:
@@ -4567,4 +4732,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as e:
+        try:
+            tlog("fatal: " + "".join(traceback.format_exception(type(e), e, e.__traceback__)))
+        except Exception:
+            pass
+        raise
