@@ -1121,7 +1121,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._status_url_range = (ustart + 1, uend)
         else:
             self._status_url_range = None
-        idx = msg.find("yt-dlp:")
+        idx = msg.find("DL videos:")
         self._status_yt_range = (idx + 1, idx + 1 + len(extra.strip(" |"))) if idx >= 0 and extra else None
         quit_label = "Quit (q)"
         qidx = msg.find(quit_label)
@@ -1201,7 +1201,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return _with_bold_x(s, None)
 
         def _emit_status(s: str) -> bytes:
-            return esc("[0m") + esc("[31m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
+            color = "33" if "DL videos:" in s else "31"
+            return esc("[0m") + esc(f"[{color}m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
 
         out += esc("[7m")
         pos = 0
@@ -2120,7 +2121,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         downloading = getattr(self, "_download_task", None) and not self._download_task.done()
         if not downloading:
             if found:
-                self.status_msg = f"yt-dlp: {len(found)} video(s)"
+                self.status_msg = f"DL videos: {len(found)}"
             else:
                 self.status_msg = ""
         try:
@@ -2159,7 +2160,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         pos = self._map_mouse(m["col"], m["row"])
         if pos is None:
-            # Status bar click: if on yt-dlp indicator, start download
+            # Status bar click: if on DL videos indicator, start download
             ts = self.term.size
             if (
                 self.status_rows > 0
@@ -2734,7 +2735,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         if self._download_task and not self._download_task.done():
             prefer_any = True
             tlog("download requested while running: cancelling previous and restarting")
-            self.status_msg = "yt-dlp: restarting..."
+            self.status_msg = "DL videos: restarting..."
             self._refresh_status()
             task = self._download_task
             proc = self._download_proc
@@ -2752,9 +2753,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             self._download_proc = None
         ytdlp = shutil.which("yt-dlp") or shutil.which("youtube-dl")
         if not ytdlp:
-            self.status_msg = "yt-dlp: not installed"
+            self.status_msg = "DL videos: not installed"
             self._refresh_status()
-            tlog("download failed: yt-dlp not installed")
+            tlog("download failed: DL tool not installed")
             return
         os.makedirs("downloads", exist_ok=True)
         tlog(f"download requested: explicit={url} candidates={len(self.video_urls)} page={self.url}")
@@ -2791,7 +2792,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         height = -1
                     done += 1
-                    self.status_msg = f"yt-dlp: probing {done}/{total}"
+                    self.status_msg = f"DL videos: probing {done}/{total}"
                     self._refresh_status()
                     return cand, height
 
@@ -2811,7 +2812,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             candidates = [url] if url else (self.video_urls[:] or [self.url])
             candidates = [c for c in candidates if c]
             if not candidates:
-                self.status_msg = "yt-dlp: no video URL found"
+                self.status_msg = "DL videos: no video URL found"
                 self._refresh_status()
                 return
             cookies_path = await self._export_cookies_file([*candidates, page_url, self.url])
@@ -2823,21 +2824,21 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         pass
             try:
                 if prefer_any:
-                    self.status_msg = "yt-dlp: selecting source (any resolution)..."
+                    self.status_msg = "DL videos: selecting source (any resolution)..."
                     self._refresh_status()
                     target = candidates[0]
                 else:
-                    self.status_msg = "yt-dlp: selecting 720p..."
+                    self.status_msg = "DL videos: selecting 720p..."
                     self._refresh_status()
                     target = await _pick_closest_720(candidates, cookies_path) if len(candidates) > 1 else candidates[0]
                 tlog(f"download target selected: {target} cookies={'yes' if cookies_path else 'no'} prefer_any={prefer_any}")
 
                 if self.url != page_url:
-                    self.status_msg = "yt-dlp: cancelled (page navigated)"
+                    self.status_msg = "DL videos: cancelled (page navigated)"
                     self._refresh_status()
                     _cleanup_cookies()
                     return
-                self.status_msg = "yt-dlp: starting..."
+                self.status_msg = "DL videos: starting..."
                 self._refresh_status()
                 cookie_args = ["--cookies", cookies_path] if cookies_path else []
                 page_title = ""
@@ -2889,7 +2890,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                                     lf.write(f"URL: {target}\nCommand: {' '.join(cmd)}\n")
                             except Exception:
                                 pass
-                            self.status_msg = "yt-dlp: cancelled (page navigated)"
+                            self.status_msg = "DL videos: cancelled (page navigated)"
                             self._refresh_status()
                             _cleanup_cookies()
                             return
@@ -2900,7 +2901,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                         output_lines.append(s)
                         m = re.search(r"(\d+(?:\.\d+)?)%", s)
                         if m and "download" in s.lower():
-                            self.status_msg = f"yt-dlp: {m.group(1)}%"
+                            self.status_msg = f"DL videos: {m.group(1)}%"
                             self._refresh_status()
                     rc = await proc.wait()
                     if self._download_proc is proc:
@@ -2925,15 +2926,15 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         pass
                     if rc == 0:
-                        self.status_msg = "yt-dlp: done"
+                        self.status_msg = "DL videos: done"
                         self._refresh_status()
                         _cleanup_cookies()
                         return
                     err = f"failed ({rc})"
                     if not prefer_any and cmd is cmds[0]:
-                        self.status_msg = "yt-dlp: 720p unavailable, trying any size..."
+                        self.status_msg = "DL videos: 720p unavailable, trying any size..."
                         self._refresh_status()
-                self.status_msg = f"yt-dlp: {err}"
+                self.status_msg = f"DL videos: {err}"
                 self._refresh_status()
                 _cleanup_cookies()
             except asyncio.CancelledError:
@@ -2945,11 +2946,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         pass
                 _cleanup_cookies()
-                self.status_msg = "yt-dlp: cancelled"
+                self.status_msg = "DL videos: cancelled"
                 self._refresh_status()
                 raise
             except Exception as e:
-                self.status_msg = f"yt-dlp: error {e}"
+                self.status_msg = f"DL videos: error {e}"
                 self._refresh_status()
                 _cleanup_cookies()
 

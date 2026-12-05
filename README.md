@@ -159,7 +159,7 @@ CLI options:
 
 ```text
 positional arguments:
-  url                   URL to open (default: https://wikipedia.org)
+  url                   URL to open (default: last visited page, or https://wikipedia.org)
 
 options:
   --chrome CHROME              Path to Chromium/Chrome binary
@@ -174,14 +174,27 @@ options:
   --sixel-encoder {auto,libsixel,img2sixel}
                                SIXEL encoder backend (default: auto; prefers libsixel if available)
   --hq                         High quality: full sixel palette and auto dithering
+  --retro-green                Retro monochrome green display mode
+  --retro-amber                Retro monochrome amber display mode
+  --profile PATH               Profile directory (default: ~/.tchrome; existing ./.tchrome overrides; '.' uses ./.tchrome)
 ```
 
 Controls:
 
-- `Ctrl-Q` or click `Ctrl-Q quit` in the status bar: quit tchrome
+- `q` / `Ctrl-Q` or click `Quit (q)` in the status bar: quit tchrome (`Q` debug-quit with state dump)
+- `Ctrl-L`: full redraw/refresh
+- `?`: help overlay
+- `o`: open URL prompt (blank); clicking the address in the status bar opens URL prompt prefilled with current URL
+- `/`: find in page, `n`: next match
+- `j`/`k`: scroll, `Space`/`b`: page down/up, `g`/`G`: top/bottom
+- `[` / `]` or Backspace (when not editing text): back/forward
+- `r`: reload
+- `a`: add bookmark, `h`: history (bookmarks/history also available from the status menu)
+- `t`: new tab, `x`: close tab, `1-4`: switch tab (max 4 tabs; tab strip shown in status bar)
+- `c`: cycle color mode (normal, green/amber flicker, green, amber, mono)
 - Mouse click/drag/move/scroll: forwarded to the page
 - Printable keys, arrows, Enter, Backspace, Tab, Esc, Ctrl keys: forwarded to Chromium
-- Video detection: tchrome periodically scans the page for media/embeds that yt-dlp may support and shows the count in the status bar; detected URLs are written to `/tmp/tchrome-videos.txt`. Click the `yt-dlp: N video(s)` status-bar indicator to download the detected video closest to 720p resolution with `yt-dlp` into `./downloads/` (falls back to any available size if 720p is unavailable); download progress is shown in the status bar. Partial/failed downloads are retried automatically every 10 seconds, up to 3 attempts, while tchrome is running; downloads are cancelled if you navigate away from the page.
+- Video detection: tchrome periodically scans the page for media/embeds that yt-dlp may support and shows the count in the status bar; detected URLs are written to `tchrome-videos.txt` in the active profile directory. Click the `DL videos: N` status-bar indicator to download the detected video closest to 720p with `yt-dlp` (into `./downloads/`) or cancel/restart with the `d` key; progress is shown in the status bar.
 
 ## How it works
 
