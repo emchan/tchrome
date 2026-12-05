@@ -56,7 +56,7 @@ def tlog(msg: str) -> None:
     except Exception:
         pass
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 import websockets
 
 
@@ -183,7 +183,7 @@ class Terminal:
     def enter(self) -> None:
         self.orig_termios = termios.tcgetattr(self.fd)
         tty.setraw(self.fd)
-        # Alternate screen, hide cursor, enable mouse (SGR + button events + motion),
+        # Alternate screen, hide cursor, enable mouse (SGR + button events + motion/hover),
         # DECSDM reset (sixel display mode: image at cursor position, no scroll),
         # shared palette (DEC mode 1070 reset = shared), clear screen.
         self.write(
@@ -191,6 +191,7 @@ class Terminal:
             + esc("[?25l")  # hide cursor
             + esc("[?1000h")  # mouse button
             + esc("[?1002h")  # button-event motion
+            + esc("[?1003h")  # any-event motion (hover)
             + esc("[?1006h")  # SGR mouse
             + esc("[?80l")   # DECSDM reset: sixel display mode (no scroll)
             + esc("[?1070l") # shared sixel palette
@@ -205,6 +206,7 @@ class Terminal:
         try:
             self.write(
                 esc("[?1006l")
+                + esc("[?1003l")
                 + esc("[?1002l")
                 + esc("[?1000l")
                 + esc("[?25h")
@@ -461,9 +463,30 @@ def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0, scan_thickness
     return img
 
 
+def _draw_hover_x(img: Image.Image, hover_pos: Optional[tuple[int, int]]) -> Image.Image:
+    if not hover_pos:
+        return img
+    x, y = hover_pos
+    if x < 0 or y < 0 or x >= img.size[0] or y >= img.size[1]:
+        return img
+    img = img.copy()
+    draw = ImageDraw.Draw(img)
+    size = 8
+    color = (255, 80, 80)
+    outline = (0, 0, 0)
+    # outline for visibility
+    for dx, dy in ((1,0),(-1,0),(0,1),(0,-1)):
+        draw.line((x - size + dx, y - size + dy, x + size + dx, y + size + dy), fill=outline, width=3)
+        draw.line((x - size + dx, y + size + dy, x + size + dx, y - size + dy), fill=outline, width=3)
+    draw.line((x - size, y - size, x + size, y + size), fill=color, width=2)
+    draw.line((x - size, y + size, x + size, y - size), fill=color, width=2)
+    return img
+
+
 def process_frame_cpu(raw: bytes, img_w: int, img_h: int, retro_mode: str, flicker_phase: int,
                       skip_unchanged: bool, last_hash: Optional[bytes],
-                      sixel_colors: int, sixel_dither: str, sixel_encoder: str):
+                      sixel_colors: int, sixel_dither: str, sixel_encoder: str,
+                      hover_pos: Optional[tuple[int, int]] = None):
     img = Image.open(__import__("io").BytesIO(raw)).convert("RGB")
     if img.size != (img_w, img_h):
         scale = min(img_w / img.size[0], img_h / img.size[1])
@@ -480,6 +503,7 @@ def process_frame_cpu(raw: bytes, img_w: int, img_h: int, retro_mode: str, flick
         content_rect = (0, 0, img_w, img_h)
     last_img = img
     img = apply_retro_mode(img, retro_mode, flicker_phase)
+    img = _draw_hover_x(img, hover_pos)
     frame_hash = None
     if skip_unchanged:
         frame_hash = hashlib.blake2b(img.tobytes(), digest_size=16).digest()
@@ -805,6 +829,8 @@ class BrowserApp:
         self._in_q = __import__('queue').Queue()
         self._worker_error = None
         self._reused_browser = False
+        self._hover_img_pos = None
+        self._hover_css_pos = None
         self.last_frame_bytes: Optional[bytes] = None
         self._last_frame_hash: Optional[bytes] = None
         self._last_img: Optional[Image.Image] = None
@@ -1213,6 +1239,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.args.sixel_colors,
                     self.args.sixel_dither,
                     self.args.sixel_encoder,
+                    self._hover_img_pos,
                 )
                 if result is None:
                     return
@@ -3000,10 +3027,58 @@ except Exception:
             sys.stderr.flush()
         return float(css_x), float(css_y)
 
+    def _img_pos_from_css(self, x: float, y: float) -> Optional[tuple[int, int]]:
+        off_x, off_y, cw, ch = self._content_rect
+        if cw <= 0 or ch <= 0 or self.viewport_w <= 0 or self.viewport_h <= 0:
+            return None
+        ix = int(off_x + x * cw / self.viewport_w)
+        iy = int(off_y + y * ch / self.viewport_h)
+        ix = max(0, min(self.img_w - 1, ix))
+        iy = max(0, min(self.img_h - 1, iy))
+        return (ix, iy)
+
+    async def _redraw_hover_cursor(self) -> None:
+        if not self._last_img or getattr(self, "_hover_redraw_busy", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_hover_last_draw", 0.0) < 0.05:
+            return
+        self._hover_redraw_busy = True
+        self._hover_last_draw = now
+        try:
+            hover_pos = self._hover_img_pos
+            last_img = self._last_img
+            def _render():
+                img = apply_retro_mode(last_img, getattr(self.args, "retro_mode", "none"), getattr(self, "_flicker_phase", 0))
+                img = _draw_hover_x(img, hover_pos)
+                return encode_sixel(
+                    img.tobytes(), img.size[0], img.size[1],
+                    colors=self.args.sixel_colors,
+                    dither=self.args.sixel_dither,
+                    method=self.args.sixel_encoder,
+                )
+            sixel = await asyncio.to_thread(_render)
+            self.last_frame_bytes = sixel
+            self._draw_frame(sixel, record_stats=False, redraw_menu=True)
+        except Exception:
+            pass
+        finally:
+            self._hover_redraw_busy = False
+
     async def _handle_mouse(self, m: dict) -> None:
         if not self.cdp:
             return
         pos = self._map_mouse(m["col"], m["row"])
+        # Hover tracking (any mouse event with position)
+        if pos is not None:
+            new_hover = self._img_pos_from_css(pos[0], pos[1])
+            if new_hover != getattr(self, "_hover_img_pos", None):
+                self._hover_img_pos = new_hover
+                asyncio.create_task(self._redraw_hover_cursor())
+        else:
+            if getattr(self, "_hover_img_pos", None) is not None:
+                self._hover_img_pos = None
+                asyncio.create_task(self._redraw_hover_cursor())
         if pos is None:
             # Status bar click: if on DL videos indicator, start download
             ts = self.term.size
