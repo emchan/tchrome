@@ -436,7 +436,7 @@ def encode_sixel(rgb_bytes: bytes, width: int, height: int, colors: int = 256, d
     return _encode_sixel_img2sixel(buf.getvalue(), colors, dither)
 
 
-def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0) -> Image.Image:
+def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0, scan_thickness: int = 1) -> Image.Image:
     if mode == "none":
         return img
     gray = img.convert("L")
@@ -452,8 +452,9 @@ def apply_retro_mode(img: Image.Image, mode: str, phase: int = 0) -> Image.Image
     if mode in ("green_flicker", "amber_flicker"):
         w, h = img.size
         dark = 60
+        t = max(1, int(scan_thickness))
         scan = Image.new("L", (1, h))
-        scan.putdata([255 if ((y + phase) % 2) == 0 else dark for y in range(h)])
+        scan.putdata([255 if (((y + phase) // t) % 2) == 0 else dark for y in range(h)])
         scan = scan.resize((w, h), Image.NEAREST)
         mask = Image.merge("RGB", (scan, scan, scan))
         img = ImageChops.multiply(img, mask)
@@ -3627,6 +3628,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._draw_status(out)
                 self._out_write(bytes(out))
             await self.setup_browser()
+            self._startup_animation_active = False
             await asyncio.sleep(0.2)
             await self._apply_layout_change()
             async def _late_apply():
@@ -3713,6 +3715,139 @@ def parse_cell_size(s: str) -> tuple[int, int]:
     else:
         raise argparse.ArgumentTypeError("cell size must be W,H")
     return int(a), int(b)
+
+
+def _render_startup_clock_frame(term: Terminal, progress: float, date_text: str, status_msg: str = "starting chrome...", flicker_phase: int = 0) -> bytes:
+    import math
+    from PIL import ImageDraw, ImageFont
+    ts = term.size
+    w = max(200, ts.pixel_w)
+    h = max(120, ts.pixel_h - (ts.cell_h * 1))
+    img = Image.new("RGB", (w, h), (0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    green = (120, 255, 140)
+    dim = (40, 120, 55)
+    amber = (255, 190, 90)
+
+    cx = w // 2
+    cy = int(h * 0.32)
+    r = max(34, int(min(w, h) * 0.20))
+
+    # Outer circle
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=green, width=3)
+    draw.ellipse((cx - r + 6, cy - r + 6, cx + r - 6, cy + r - 6), outline=dim, width=1)
+
+    # Ticks
+    for i in range(60):
+        ang = math.radians(i * 6 - 90)
+        inner = r - (10 if i % 5 == 0 else 5)
+        outer = r - 3
+        x1 = cx + inner * math.cos(ang)
+        y1 = cy + inner * math.sin(ang)
+        x2 = cx + outer * math.cos(ang)
+        y2 = cy + outer * math.sin(ang)
+        draw.line((x1, y1, x2, y2), fill=green if i % 5 == 0 else dim, width=2 if i % 5 == 0 else 1)
+
+    # Hands moving backward (counterclockwise as progress increases)
+    t = max(0.0, min(1.0, progress))
+    sec_ang = math.radians(-90 - t * 360.0 * 2.0)
+    min_ang = math.radians(-90 - t * 360.0 * 0.35)
+    hour_ang = math.radians(-90 - t * 360.0 * 0.08)
+
+    def hand(ang, length, width, color):
+        x2 = cx + length * math.cos(ang)
+        y2 = cy + length * math.sin(ang)
+        draw.line((cx, cy, x2, y2), fill=color, width=width)
+
+    hand(hour_ang, r * 0.50, 5, green)
+    hand(min_ang, r * 0.72, 3, green)
+    hand(sec_ang, r * 0.86, 2, amber)
+    draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=green, outline=green)
+
+    # Date / labels
+    font_big = None
+    font_small = None
+    try:
+        font_big = ImageFont.load_default(size=max(18, int(r * 0.22)))
+    except Exception:
+        try:
+            font_big = ImageFont.load_default()
+        except Exception:
+            font_big = None
+    try:
+        font_small = ImageFont.load_default(size=max(14, int(r * 0.14)))
+    except Exception:
+        try:
+            font_small = ImageFont.load_default()
+        except Exception:
+            font_small = None
+    lines = [(date_text, green, font_big), ("REWINDING TO UNIX EPOCH", dim, font_small)]
+    y = cy + r + 20
+    for line, color, font in lines:
+        try:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+        except Exception:
+            tw = len(line) * 8
+            th = 12
+        draw.text((cx - tw / 2, y), line, fill=color, font=font)
+        y += th + 10
+
+    # Prepare ASCII art brand (draw after flicker so colors stay true)
+    art = [
+        r"  _       _                                ",
+        r" | |_  ___| |__  _ __ ___  _ __ ___   ___  ",
+        r" | __|/ __| '_ \| '__/ _ \| '_ ` _ \ / _ \ ",
+        r" | |_ | (__| | | | | | (_) | | | | | |  __/ ",
+        r"  \__|\___|_| |_|_|  \___/|_| |_| |_|\___| ",
+    ]
+    try:
+        art_font = ImageFont.load_default(size=max(18, int(min(w, h) * 0.04)))
+    except Exception:
+        try:
+            art_font = ImageFont.load_default()
+        except Exception:
+            art_font = None
+    # split points (approx chars): tch | ro | me
+    split1, split2 = 16, 28
+    art_y = y + 10
+    for row in art:
+        row = row.rstrip("\n")
+        try:
+            bbox = draw.textbbox((0, 0), "█", font=art_font)
+            cw = max(1, (bbox[2] - bbox[0]))
+            ch = max(1, (bbox[3] - bbox[1]))
+        except Exception:
+            cw, ch = 10, 18
+        total_w = len(row) * cw
+        x0 = cx - total_w / 2
+        for i, ch_ in enumerate(row):
+            if i < split1:
+                color = (0, 255, 0)      # tch - green (status bar)
+            elif i < split2:
+                color = (255, 255, 255)   # ro - white (status bar)
+            else:
+                color = (255, 255, 0)     # me - yellow/amber (status bar)
+            if ch_ != " ":
+                draw.text((x0 + i * cw, art_y), ch_, fill=color, font=art_font)
+        art_y += ch + 3
+
+    out = bytearray()
+    out += esc("[H")
+    six = encode_sixel(img.tobytes(), img.size[0], img.size[1], colors=64, dither="none", method="auto")
+    out += six
+
+    # status row
+    status_row = max(1, ts.rows)
+    msg_full = f" tchrome | {status_msg} "
+    msg_full = msg_full[:max(1, ts.cols - 1)].ljust(max(1, ts.cols - 1))
+    out += esc(f"[{status_row};1H")
+    out += esc("[0m")
+    out += esc("[7m")
+    out += msg_full.encode("utf-8", errors="replace")
+    out += esc("[0m")
+    return bytes(out)
 
 
 def normalize_url(arg: str) -> str:
@@ -3850,6 +3985,7 @@ def main() -> None:
 
     # Main display thread (GUI) + worker thread (Chromium/rendering/downloads).
     app._gui_thread_mode = True
+    app._startup_animation_active = True
     term = app.term
     term.enter()
 
@@ -3860,6 +3996,7 @@ def main() -> None:
             app._worker_error = e
             tlog(f"worker error: {e}")
         finally:
+            app._startup_animation_active = False
             try:
                 app._out_q.put_nowait(None)
             except Exception:
@@ -3869,11 +4006,19 @@ def main() -> None:
     wt.start()
 
     _NO_OUT = object()
+    anim_start = time.monotonic()
+    last_anim = 0.0
+    anim_frame = 0
     try:
         import select as _select
+        from datetime import date, timedelta
         saw_end = False
+        start_date = date.today()
+        epoch_date = date(1970, 1, 1)
+        total_days = max(1, (start_date - epoch_date).days)
         while not saw_end:
             # Drain pending output to terminal.
+            drained_any = False
             while True:
                 try:
                     item = app._out_q.get_nowait()
@@ -3884,7 +4029,8 @@ def main() -> None:
                 if item is None:
                     saw_end = True
                     break
-                if item:
+                if item and not app._startup_animation_active:
+                    drained_any = True
                     try:
                         term.write(item)
                     except Exception:
@@ -3892,9 +4038,28 @@ def main() -> None:
             if saw_end:
                 break
 
+            # Startup animation (retro clock + epoch countdown) while Chrome loads.
+            if app._startup_animation_active:
+                now = time.monotonic()
+                if now - last_anim >= 0.1:
+                    last_anim = now
+                    elapsed = now - anim_start
+                    p = (elapsed % 3.0) / 3.0
+                    days = int(round(total_days * (1.0 - p)))
+                    days = max(0, min(total_days, days))
+                    d = epoch_date + timedelta(days=days)
+                    date_text = d.strftime("%Y-%m-%d")
+                    try:
+                        frame = _render_startup_clock_frame(term, p, date_text, app.status_msg or "starting chrome...", flicker_phase=anim_frame)
+                        term.write(frame)
+                        anim_frame += 1
+                    except Exception:
+                        pass
+
             # Read input on main thread and forward to worker.
+            timeout = 0.05 if not app._startup_animation_active else 0.02
             try:
-                r, _, _ = _select.select([term.fd], [], [], 0.05)
+                r, _, _ = _select.select([term.fd], [], [], timeout)
             except Exception:
                 r = []
             if r:
@@ -3909,6 +4074,9 @@ def main() -> None:
                         pass
 
             if not wt.is_alive() and app._out_q.empty():
+                # worker exited; stop animation
+                if app._startup_animation_active:
+                    app._startup_animation_active = False
                 break
     except KeyboardInterrupt:
         try:
