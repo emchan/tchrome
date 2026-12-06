@@ -1501,8 +1501,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         status_row = ts.rows
         url = self.url
         status_msg = getattr(self, "status_msg", "") or ""
-        extra = f" | {status_msg}" if status_msg and not status_msg.startswith("DL videos:") else ""
-        dl = f"{status_msg} | " if status_msg.startswith("DL videos:") else ""
+        extra = f" | {status_msg}" if status_msg and not (status_msg.startswith("DL videos:") or status_msg.startswith("DL image:")) else ""
+        dl = f"{status_msg} | " if (status_msg.startswith("DL videos:") or status_msg.startswith("DL image:")) else ""
         rate = self._xfer_rate_str()
         fps = self._fps_str()
         display_url = url
@@ -1604,7 +1604,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         else:
             self._status_url_range = None
         idx = msg.find("DL videos:")
-        if idx >= 0 and status_msg.startswith("DL videos:"):
+        if idx < 0:
+            idx = msg.find("DL image:")
+        if idx >= 0 and (status_msg.startswith("DL videos:") or status_msg.startswith("DL image:")):
             self._status_yt_range = (idx + 1, idx + len(status_msg))
         else:
             self._status_yt_range = None
@@ -1682,7 +1684,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return _with_bold_x(s, None)
 
         def _emit_status(s: str) -> bytes:
-            color = "33" if "DL videos:" in s else "31"
+            color = "33" if ("DL videos:" in s or "DL image:" in s) else "31"
             return esc("[0m") + esc(f"[{color}m") + s.encode("utf-8", errors="replace") + esc("[0m") + esc("[7m")
 
         out += esc("[7m")
@@ -3961,6 +3963,85 @@ except Exception:
         except Exception:
             return None
 
+    async def _download_largest_image(self, page_url: str) -> None:
+        import urllib.parse, urllib.request
+        if not self.cdp:
+            self.status_msg = "DL image: no page"
+            self._refresh_status()
+            return
+        js = r"""
+(() => {
+  const imgs = Array.from(document.images || []);
+  const items = imgs.map(img => {
+    const src = img.currentSrc || img.src || '';
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    return {src, w, h, area: w*h};
+  }).filter(x => x.src && x.area > 0 && !x.src.startsWith('data:'));
+  items.sort((a,b) => b.area - a.area);
+  return items.slice(0, 5);
+})()
+"""
+        try:
+            r = await self.send("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            items = r.get("result", {}).get("value") or []
+        except Exception as e:
+            self.status_msg = f"DL image: err {e}"
+            self._refresh_status()
+            return
+        if not items:
+            self.status_msg = "DL image: no images found"
+            self._refresh_status()
+            return
+        best = items[0]
+        src = str(best.get("src") or "")
+        if not src:
+            self.status_msg = "DL image: no images found"
+            self._refresh_status()
+            return
+        # resolve relative URLs
+        try:
+            src = urllib.parse.urljoin(page_url or self.url, src)
+        except Exception:
+            pass
+        os.makedirs("downloads", exist_ok=True)
+        page_title = ""
+        try:
+            rr = await self.send("Runtime.evaluate", {"expression": "document.title || ''", "returnByValue": True})
+            page_title = str(rr.get("result", {}).get("value") or "").strip()
+        except Exception:
+            page_title = ""
+        safe_title = re.sub(r'[\\/:*?"<>|]+', "_", page_title).strip(" ._")
+        if len(safe_title) > 180:
+            safe_title = safe_title[:180].rstrip(" ._")
+        # filename from URL
+        name = os.path.basename(urllib.parse.urlsplit(src).path) or "image"
+        name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" ._") or "image"
+        if safe_title:
+            root, ext = os.path.splitext(name)
+            if not ext:
+                ext = ".img"
+            name = f"{safe_title} - {root}{ext}"
+        out_path = os.path.join("downloads", name)
+        self.status_msg = "DL image: downloading..."
+        self._refresh_status()
+        tlog(f"image download: {src} -> {out_path}")
+        def _do():
+            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            with open(out_path, "wb") as f:
+                f.write(data)
+            return len(data)
+        try:
+            n = await asyncio.to_thread(_do)
+            self.status_msg = f"DL image: done ({n//1024} KB)"
+            self._refresh_status()
+        except Exception as e:
+            tlog(f"image download failed: {e}")
+            self.status_msg = f"DL image: failed ({e})"
+            self._refresh_status()
+
     async def download_video(self, url: Optional[str] = None) -> None:
         """Download video with yt-dlp into ./downloads."""
         prefer_any = False
@@ -3994,12 +4075,27 @@ except Exception:
 
         async def _run(prefer_any: bool = False):
             page_url = self.url
-            candidates = [url] if url else (self.video_urls[:] or [self.url])
+            candidates = [url] if url else (self.video_urls[:] or [])
             candidates = [c for c in candidates if c]
             if not candidates:
-                self.status_msg = "DL videos: no video URL found"
-                self._refresh_status()
-                return
+                # If page looks like a video page, try yt-dlp on it; otherwise download largest image.
+                page = (self.url or "").strip()
+                video_page = False
+                try:
+                    pats = [r"youtube\.com/watch", r"youtu\.be/", r"youtube\.com/shorts/",
+                            r"youtube\.com/embed/", r"vimeo\.com/", r"dailymotion\.com/",
+                            r"twitch\.tv/videos/", r"twitch\.tv/.+/clip/", r"twitter\.com/.+/status/",
+                            r"x\.com/.+/status/", r"soundcloud\.com/", r"tiktok\.com/"]
+                    lp = page.lower()
+                    video_page = any(re.search(p, lp) for p in pats)
+                except Exception:
+                    video_page = False
+                if video_page:
+                    candidates = [page]
+                else:
+                    await self._download_largest_image(page_url=page_url)
+                    _cleanup_cookies()
+                    return
             cookies_path = await self._export_cookies_file([*candidates, page_url, self.url])
             def _cleanup_cookies():
                 if cookies_path:
