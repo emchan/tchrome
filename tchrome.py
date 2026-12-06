@@ -1735,7 +1735,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         sys.stderr.flush()
 
     def _main_menu_items(self) -> list[str]:
-        return ["Go to URL... (o)", "Search web (s)", "Back (Backspace)", "Forward", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Search History (H)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
+        return ["Go to URL... (o)", "Search web (s)", "Back ([ / Backspace)", "Forward (])", "Bookmarks (Ctrl-B)", "Add Bookmark (a)", "History (h)", "Search History (H)", "Help (?)", "Cycle Color Mode (c)", "Quit (q/Q)", "Close"]
 
     async def _open_nav_menu(self) -> None:
         self._menu = {"mode": "main", "selected": 0, "items": self._main_menu_items(), "input": ""}
@@ -2140,11 +2140,11 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                 self._draw_menu()
                 return
-            if choice == "Back (Backspace)":
+            if choice == "Back ([ / Backspace)":
                 self._close_menu()
                 await self._nav_back_forward("back")
                 return
-            if choice == "Forward":
+            if choice == "Forward (])":
                 self._close_menu()
                 await self._nav_back_forward("forward")
                 return
@@ -2916,10 +2916,10 @@ except Exception:
                     self._close_menu()
                     self._menu = {"mode": "url", "selected": 0, "items": [], "input": ""}
                     self._draw_menu()
-                elif choice == "Back (Backspace)":
+                elif choice == "Back ([ / Backspace)":
                     self._close_menu()
                     await self._nav_back_forward("back")
-                elif choice == "Forward":
+                elif choice == "Forward (])":
                     self._close_menu()
                     await self._nav_back_forward("forward")
                 elif choice == "Bookmarks (Ctrl-B)":
@@ -3736,13 +3736,25 @@ except Exception:
                             tlog(f"da1 {sorted(attrs)} sixel={4 in attrs}")
                             continue
                         if seq in SPECIAL_KEYS:
-                            await self._handle_key(seq)
+                            try:
+                                await self._handle_key(seq)
+                            except Exception as e:
+                                tlog(f"key err: {e}")
+                                if "CDP not connected" in str(e) or "not attached" in str(e).lower():
+                                    self.status_msg = "CDP: disconnected"
+                                    self._refresh_status()
                         continue
                     # SS3
                     if buf.startswith(b"\x1bO") and len(buf) >= 3:
                         seq = buf[:3].decode("ascii", "replace")
                         buf = buf[3:]
-                        await self._handle_key(seq)
+                        try:
+                            await self._handle_key(seq)
+                        except Exception as e:
+                            tlog(f"key err: {e}")
+                            if "CDP not connected" in str(e) or "not attached" in str(e).lower():
+                                self.status_msg = "CDP: disconnected"
+                                self._refresh_status()
                         continue
                     if buf.startswith(b"\x1b"):
                         # bare escape or unknown - wait briefly for more
@@ -3754,12 +3766,18 @@ except Exception:
                                 continue
                             except asyncio.TimeoutError:
                                 buf = buf[1:]
-                                await self._handle_key("\x1b")
+                                try:
+                                    await self._handle_key("\x1b")
+                                except Exception as e:
+                                    tlog(f"key err: {e}")
                                 continue
                         else:
                             # unknown escape, drop ESC
                             buf = buf[1:]
-                            await self._handle_key("\x1b")
+                            try:
+                                await self._handle_key("\x1b")
+                            except Exception as e:
+                                tlog(f"key err: {e}")
                             continue
                     # UTF-8 decode one char
                     b0 = buf[0:1]
@@ -3782,7 +3800,13 @@ except Exception:
                                 except Exception:
                                     buf = buf[1:]
                                     continue
-                    await self._handle_key(ch)
+                    try:
+                        await self._handle_key(ch)
+                    except Exception as e:
+                        tlog(f"key err: {e}")
+                        if "CDP not connected" in str(e) or "not attached" in str(e).lower():
+                            self.status_msg = "CDP: disconnected"
+                            self._refresh_status()
         finally:
             loop.remove_reader(self.term.fd)
 
