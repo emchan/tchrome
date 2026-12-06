@@ -3180,7 +3180,7 @@ except Exception:
             r"twitch\.tv/videos/", r"twitch\.tv/.+/clip/", r"twitter\.com/.+/status/",
             r"x\.com/.+/status/", r"soundcloud\.com/", r"tiktok\.com/",
         ]
-        media_ext = (".mp4",".m3u8",".webm",".mp3",".m4a",".ogg",".wav",".flv",".mkv",".mov")
+        media_ext = (".mp4",".m3u8",".webm",".mp3",".m4a",".ogg",".wav",".flv",".mkv",".mov",".gif",".gifv")
         seen = set()
         found = []
         for u in candidates:
@@ -4098,6 +4098,49 @@ except Exception:
                     except Exception:
                         pass
                     if rc == 0:
+                        # Convert downloaded GIF to MP4 (FILE.gif.mp4)
+                        try:
+                            downloaded = None
+                            for ol in reversed(output_lines):
+                                m2 = re.search(r'Destination:\s+(.+)$', ol)
+                                if m2:
+                                    downloaded = m2.group(1).strip(); break
+                                m2 = re.search(r'Merger.*?"(.+)"', ol)
+                                if m2:
+                                    downloaded = m2.group(1).strip(); break
+                                m2 = re.search(r'\[download\]\s+(.+?)\s+has already been downloaded', ol)
+                                if m2:
+                                    downloaded = m2.group(1).strip(); break
+                                m2 = re.search(r'Already downloaded\s+(.+)$', ol)
+                                if m2:
+                                    downloaded = m2.group(1).strip(); break
+                            if downloaded and downloaded.lower().endswith('.gif') and os.path.exists(downloaded):
+                                mp4 = downloaded + '.mp4'
+                                ff = shutil.which('ffmpeg')
+                                if ff:
+                                    self.status_msg = "DL videos: converting gif..."
+                                    self._refresh_status()
+                                    p = await asyncio.create_subprocess_exec(
+                                        ff, '-y', '-i', downloaded,
+                                        '-movflags', 'faststart', '-pix_fmt', 'yuv420p',
+                                        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                                        mp4,
+                                        stdout=asyncio.subprocess.DEVNULL,
+                                        stderr=asyncio.subprocess.DEVNULL,
+                                    )
+                                    await p.wait()
+                                    if p.returncode == 0:
+                                        try:
+                                            os.unlink(downloaded)
+                                            tlog(f"gif converted: {downloaded} -> {mp4} (deleted gif)")
+                                        except Exception as _de:
+                                            tlog(f"gif converted but delete failed: {downloaded} err={_de}")
+                                    else:
+                                        tlog(f"gif convert failed rc={p.returncode}: {downloaded}")
+                                else:
+                                    tlog("gif convert skipped: ffmpeg not found")
+                        except Exception as _e:
+                            tlog(f"gif convert err: {_e}")
                         self.status_msg = "DL videos: done"
                         self._refresh_status()
                         _cleanup_cookies()
