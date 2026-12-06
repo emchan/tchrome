@@ -3584,8 +3584,8 @@ except Exception:
                 return
         if not self.cdp:
             return
-        # Ctrl keys
-        if len(key) == 1 and 1 <= ord(key) <= 26:
+        # Ctrl keys (but not Enter/Tab/Backspace/Newline which are SPECIAL_KEYS)
+        if len(key) == 1 and 1 <= ord(key) <= 26 and key not in SPECIAL_KEYS:
             ch = chr(ord("a") + ord(key) - 1)
             if ch == "y":  # Ctrl-Y: detect yt-dlp-downloadable videos
                 found = await self.detect_videos()
