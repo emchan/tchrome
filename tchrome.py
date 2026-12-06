@@ -1286,6 +1286,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     self.url = self.args.url
                 else:
                     self.url = url
+                # Reset title on navigation; _record_history_entry/load event will refresh it.
+                self.title = ""
+                try:
+                    self._sync_active_tab_state()
+                except Exception:
+                    pass
                 if (self.url or "").startswith("about:blank"):
                     # Don't persist idle/blank page as last visited URL.
                     pass
