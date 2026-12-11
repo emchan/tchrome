@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+.venv/
 chrome-profile/
 downloads/
 yt-dlp.log

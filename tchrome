@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Prefer the project's local virtualenv when it exists.
+if [[ -x "$DIR/.venv/bin/python" ]]; then
+  exec "$DIR/.venv/bin/python" "$DIR/tchrome.py" "$@"
+fi
+
 exec python3 "$DIR/tchrome.py" "$@"
