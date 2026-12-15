@@ -1797,7 +1797,7 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             "o open URL  s web search  r reload  / find  n next",
             "[ back  ] forward  ? help  h history  H search history",
             "t new tab  x close tab  1-4 switch tab",
-            "a add bookmark  Ctrl-B bookmarks  d download",
+            "a add bookmark  Ctrl-B bookmarks  d download  D save page",
             "c cycle color  Click brand: menu  Click URL: open",
         ]
 
@@ -3498,7 +3498,7 @@ except Exception:
             if not await self._is_editing_text():
                 await self._nav_back_forward("back")
                 return
-        if key in ("q", "/", "d", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "s", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
+        if key in ("q", "/", "d", "D", "n", "j", "k", "b", " ", "g", "G", "o", "r", "a", "s", "[", "]", "Q", "h", "H", "?", "t", "x", "1", "2", "3", "4", "c") and not await self._is_editing_text():
             if key == "q":
                 self._request_quit()
                 return
@@ -3533,6 +3533,10 @@ except Exception:
             if key == "d":
                 if self.cdp:
                     await self.download_video()
+                return
+            if key == "D":
+                if self.cdp:
+                    asyncio.create_task(self.save_page_monolith())
                 return
             if key == "/":
                 if self.cdp:
@@ -4041,6 +4045,78 @@ except Exception:
             tlog(f"image download failed: {e}")
             self.status_msg = f"DL image: failed ({e})"
             self._refresh_status()
+
+    async def save_page_monolith(self) -> None:
+        """Save current page as a single HTML file using monolith + exported cookies."""
+        if not self.cdp:
+            self.status_msg = "Save page: no page"
+            self._refresh_status()
+            return
+        monolith = shutil.which("monolith")
+        if not monolith:
+            self.status_msg = "Save page: monolith not installed"
+            self._refresh_status()
+            return
+        os.makedirs("downloads", exist_ok=True)
+        page_url = (self.url or "").strip()
+        if not page_url:
+            self.status_msg = "Save page: no URL"
+            self._refresh_status()
+            return
+        self.status_msg = "Save page: exporting cookies..."
+        self._refresh_status()
+        cookies_path = await self._export_cookies_file([page_url])
+        try:
+            page_title = ""
+            try:
+                r = await self.send("Runtime.evaluate", {"expression": "document.title || ''", "returnByValue": True})
+                page_title = str(r.get("result", {}).get("value") or "").strip()
+            except Exception:
+                page_title = ""
+            safe_title = re.sub(r'[\\/:*?"<>|]+', "_", page_title).strip(" ._")
+            if len(safe_title) > 180:
+                safe_title = safe_title[:180].rstrip(" ._")
+            if not safe_title:
+                safe_title = "page"
+            out_path = os.path.join("downloads", safe_title + ".html")
+            base = out_path
+            i = 1
+            while os.path.exists(out_path):
+                out_path = os.path.join("downloads", f"{safe_title}-{i}.html")
+                i += 1
+            cmd = [monolith]
+            if cookies_path:
+                cmd += ["-C", cookies_path]
+            cmd += [page_url, "-o", out_path]
+            tlog(f"save page: {' '.join(cmd)}")
+            self.status_msg = "Save page: saving..."
+            self._refresh_status()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await proc.communicate()
+            log_text = (out or b"").decode("utf-8", "replace")[-4000:]
+            try:
+                with open(profile_path("tchrome.log"), "a", encoding="utf-8") as lf:
+                    lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} monolith rc={proc.returncode} url={page_url}\n")
+                    if log_text.strip():
+                        for line in log_text.splitlines()[-40:]:
+                            lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} monolith> {line}\n")
+            except Exception:
+                pass
+            if proc.returncode == 0:
+                self.status_msg = f"Save page: done ({os.path.basename(out_path)})"
+            else:
+                self.status_msg = f"Save page: failed ({proc.returncode})"
+            self._refresh_status()
+        finally:
+            if cookies_path:
+                try:
+                    os.unlink(cookies_path)
+                except Exception:
+                    pass
 
     async def download_video(self, url: Optional[str] = None) -> None:
         """Download video with yt-dlp into ./downloads."""
