@@ -110,11 +110,15 @@ Pillow>=10.0
 
 ## Install
 
-From the repository root:
+From the repository root, create a local virtualenv and install the dependencies:
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
+
+The `./tchrome` launcher automatically uses `.venv/bin/python` when the
+virtualenv exists, and falls back to the system `python3` otherwise.
 
 Install system dependencies as needed for your distro. For Debian/Ubuntu, the packages are typically:
 
