@@ -37,6 +37,7 @@ from typing import Optional
 
 
 _PROFILE_DIR = os.path.expanduser("~/.tchrome")
+_FAULTHANDLER_FILE = None
 
 
 def set_profile_dir(path: str) -> None:
@@ -588,11 +589,16 @@ class CDP:
         payload = {"id": msg_id, "method": method}
         if params is not None:
             payload["params"] = params
-        await self.ws.send(json.dumps(payload))
+        payload_json = json.dumps(payload)
+        # Never wait forever on a wedged page target: a lost response would
+        # otherwise freeze input handling and the UI permanently.
         if timeout is None:
+            timeout = 30.0
+        async def _roundtrip():
+            await self.ws.send(payload_json)
             return await fut
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(_roundtrip(), timeout=timeout)
         except asyncio.TimeoutError:
             self._pending.pop(msg_id, None)
             if not fut.done():
@@ -850,6 +856,14 @@ class BrowserApp:
         self._flicker_phase = 0
         self._last_frame_draw = 0.0
         self._min_frame_interval = 1.0 / 30.0
+        # Adaptive frame pacing: measure how long a frame takes to encode+send
+        # and only acknowledge screencast frames at that achievable rate.
+        self._frame_cost_ema = 0.0
+        self._write_cost_ema = 0.0
+        self._achievable_fps = 0.0
+        self._frame_backlog: deque = deque()
+        self._frame_consumer_task: Optional[asyncio.Task] = None
+        self._frames_skipped = 0
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -1267,16 +1281,21 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         method = msg.get("method")
         params = msg.get("params", {})
         if method == "Page.screencastFrame":
-            session_id = msg.get("sessionId")
             data = params.get("data")
             sid = params.get("sessionId")
-            # Ack ASAP
-            try:
-                await self.send("Page.screencastFrameAck", {"sessionId": sid})
-            except Exception:
-                pass
             if data:
-                asyncio.create_task(self._handle_frame(data))
+                # Do not ack here: a frame is acked only after it has been
+                # handled, so Chromium sends new frames at the achievable rate
+                # instead of flooding us with frames we would drop.
+                self._frame_backlog.append((sid, data))
+                # Safety bound in case acks are not gating (older Chromium):
+                # drop oldest queued frames and ack them so we never grow.
+                while len(self._frame_backlog) > 2:
+                    old_sid, _ = self._frame_backlog.popleft()
+                    self._frames_skipped += 1
+                    self._ack_screencast_frame(old_sid)
+                if self._frame_consumer_task is None or self._frame_consumer_task.done():
+                    self._frame_consumer_task = asyncio.create_task(self._frame_consumer())
         elif method == "Page.frameNavigated":
             frame = params.get("frame", {})
             if frame.get("parentId") is None:
@@ -1308,13 +1327,50 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             asyncio.create_task(self._restore_scroll_position(self.url))
             asyncio.create_task(self._record_history_entry())
 
+    def _ack_screencast_frame(self, sid) -> None:
+        if sid is None:
+            return
+        async def _ack():
+            try:
+                await self.send("Page.screencastFrameAck", {"sessionId": sid})
+            except Exception:
+                pass
+        asyncio.create_task(_ack())
+
+    def _update_achievable_rate(self) -> None:
+        cost = self._frame_cost_ema
+        if getattr(self, "_gui_thread_mode", False):
+            cost += self._write_cost_ema
+        if cost <= 0:
+            return
+        self._achievable_fps = 1.0 / cost
+        self._min_frame_interval = max(cost, 1.0 / 60.0)
+
+    async def _frame_consumer(self) -> None:
+        # Handle queued screencast frames one at a time, acking each afterwards.
+        # The ack releases Chromium to send exactly one more frame, so the
+        # stream is paced by our real processing speed.
+        while self._frame_backlog and self.running:
+            sid, data = self._frame_backlog.popleft()
+            try:
+                await self._handle_frame(data)
+            finally:
+                if sid is not None:
+                    try:
+                        await self.send("Page.screencastFrameAck", {"sessionId": sid})
+                    except Exception:
+                        pass
+
     async def _handle_frame(self, b64: str) -> None:
         if self.frame_lock.locked():
             return  # drop frame if busy
-        now = time.monotonic()
-        if now - self._last_frame_draw < self._min_frame_interval:
+        # If terminal output is backed up, skip: the achievable rate is
+        # limited by the slowest stage (encode or terminal write).
+        if getattr(self, "_gui_thread_mode", False) and self._out_q.qsize() >= 2:
+            self._frames_skipped += 1
             return
         async with self.frame_lock:
+            t_frame_start = time.monotonic()
             try:
                 raw = base64.b64decode(b64)
                 old_layout = (self.img_w, self.img_h)
@@ -1375,6 +1431,13 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
                 self._last_frame_draw = time.monotonic()
+                cost = self._last_frame_draw - t_frame_start
+                if cost > 0:
+                    if self._frame_cost_ema <= 0:
+                        self._frame_cost_ema = cost
+                    else:
+                        self._frame_cost_ema = self._frame_cost_ema * 0.8 + cost * 0.2
+                    self._update_achievable_rate()
             except Exception as e:
                 self._log_status(f"frame err: {e}")
 
@@ -3407,6 +3470,7 @@ except Exception:
         lines.append(f"fps={self._fps_str()} xfer={self._xfer_rate_str()}")
         lines.append(f"frame_lock_locked={self.frame_lock.locked()}")
         lines.append(f"last_frame_draw_ago={now - self._last_frame_draw:.3f}s min_frame_interval={self._min_frame_interval:.3f}s")
+        lines.append(f"frame_cost_ema={self._frame_cost_ema:.3f}s write_cost_ema={self._write_cost_ema:.3f}s achievable_fps={self._achievable_fps:.1f} backlog={len(self._frame_backlog)} skipped={self._frames_skipped}")
         lines.append(f"frame_times={len(self._frame_times)} xfer_samples={len(self._xfer_samples)}")
         lines.append(f"last_frame_bytes={len(self.last_frame_bytes) if self.last_frame_bytes else 0}")
         lines.append(f"retro_mode={getattr(self.args,'retro_mode','none')} flicker_phase={getattr(self,'_flicker_phase',0)}")
@@ -4778,6 +4842,17 @@ def main() -> None:
     args.profile_dir = profile_dir
     set_profile_dir(profile_dir)
 
+    # Enable stack dumps on SIGUSR1 so a hung process can be debugged
+    # without ptrace: kill -USR1 <pid> writes all thread stacks to the log.
+    global _FAULTHANDLER_FILE
+    try:
+        import faulthandler
+        _FAULTHANDLER_FILE = open(profile_path("tchrome-faulthandler.log"), "a", encoding="utf-8")
+        faulthandler.register(signal.SIGUSR1, file=_FAULTHANDLER_FILE, all_threads=True)
+        tlog("faulthandler enabled (SIGUSR1 dumps stacks)")
+    except Exception:
+        _FAULTHANDLER_FILE = None
+
     loaded_tabs = []
     active_tab = 0
     state_path = os.path.join(profile_dir, "tchrome-state.json")
@@ -4906,7 +4981,15 @@ def main() -> None:
                 if item and not app._startup_animation_active:
                     drained_any = True
                     try:
+                        _wt0 = time.monotonic()
                         term.write(item)
+                        _wdt = time.monotonic() - _wt0
+                        if _wdt > 0:
+                            if app._write_cost_ema <= 0:
+                                app._write_cost_ema = _wdt
+                            else:
+                                app._write_cost_ema = app._write_cost_ema * 0.8 + _wdt * 0.2
+                            app._update_achievable_rate()
                     except Exception:
                         pass
             if saw_end:
