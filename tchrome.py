@@ -864,6 +864,13 @@ class BrowserApp:
         self._frame_backlog: deque = deque()
         self._frame_consumer_task: Optional[asyncio.Task] = None
         self._frames_skipped = 0
+        # Output rate limit (bytes/sec) enforced by dropping frames.
+        try:
+            self._rate_limit_bps = max(0.0, float(getattr(args, "max_kbps", 500.0))) * 1024.0
+        except Exception:
+            self._rate_limit_bps = 500.0 * 1024.0
+        self._rate_tokens = self._rate_limit_bps
+        self._rate_last = time.monotonic()
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -1337,6 +1344,26 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 pass
         asyncio.create_task(_ack())
 
+    def _rate_refill(self) -> None:
+        now = time.monotonic()
+        dt = now - self._rate_last
+        self._rate_last = now
+        if self._rate_limit_bps > 0 and dt > 0:
+            self._rate_tokens = min(self._rate_limit_bps, self._rate_tokens + dt * self._rate_limit_bps)
+
+    def _rate_check(self, nbytes: int, consume: bool = False) -> bool:
+        # Token bucket over terminal output; frames are dropped when empty.
+        if self._rate_limit_bps <= 0:
+            return True
+        self._rate_refill()
+        # A single frame can exceed the whole bucket; never block it forever.
+        need = min(nbytes, self._rate_limit_bps)
+        if need <= self._rate_tokens:
+            if consume:
+                self._rate_tokens -= need
+            return True
+        return False
+
     def _update_achievable_rate(self) -> None:
         cost = self._frame_cost_ema
         if getattr(self, "_gui_thread_mode", False):
@@ -1371,6 +1398,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return
         async with self.frame_lock:
             t_frame_start = time.monotonic()
+            # Rate limit: estimate with the previous frame size before paying
+            # the encode cost; drop the frame if the budget is exhausted.
+            est = len(self.last_frame_bytes or b"") or 65536
+            if not self._rate_check(est):
+                self._frames_skipped += 1
+                return
             try:
                 raw = base64.b64decode(b64)
                 old_layout = (self.img_w, self.img_h)
@@ -1428,6 +1461,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._content_rect = content_rect
                 if frame_hash is not None:
                     self._last_frame_hash = frame_hash
+                if not self._rate_check(len(sixel), consume=True):
+                    self._frames_skipped += 1
+                    return
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
                 self._last_frame_draw = time.monotonic()
@@ -1539,6 +1575,12 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return f"{'0.0':>5} fps"
         return f"{(len(self._frame_times) - 1) / elapsed:>5.1f} fps"
 
+    def _latency_str(self) -> str:
+        cost = self._frame_cost_ema
+        if getattr(self, "_gui_thread_mode", False):
+            cost += self._write_cost_ema
+        return f"{cost * 1000:>5.0f} ms"
+
     def _draw_frame(self, sixel: bytes, record_stats: bool = True, redraw_menu: bool = True) -> None:
         ts = self.term.size
         # Move to image origin (1-based rows/cols)
@@ -1579,7 +1621,8 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         }
         brand = brand_map.get(mode, " tchrome")
         res = "{0}x{1}".format(self.viewport_w, self.viewport_h)
-        cycle = [res, fps, rate]
+        lat = self._latency_str()
+        cycle = [res, fps, rate, lat]
         metric_w = max(len(s) for s in cycle)
         metric = cycle[int(time.monotonic()) % len(cycle)].rjust(metric_w)
         right = f"{dl}{metric} | Quit (q) "
@@ -3337,6 +3380,8 @@ except Exception:
                     method=self.args.sixel_encoder,
                 )
             sixel = await asyncio.to_thread(_render)
+            if not self._rate_check(len(sixel), consume=True):
+                return
             self.last_frame_bytes = sixel
             self._draw_frame(sixel, record_stats=False, redraw_menu=True)
         except Exception:
@@ -3471,6 +3516,7 @@ except Exception:
         lines.append(f"frame_lock_locked={self.frame_lock.locked()}")
         lines.append(f"last_frame_draw_ago={now - self._last_frame_draw:.3f}s min_frame_interval={self._min_frame_interval:.3f}s")
         lines.append(f"frame_cost_ema={self._frame_cost_ema:.3f}s write_cost_ema={self._write_cost_ema:.3f}s achievable_fps={self._achievable_fps:.1f} backlog={len(self._frame_backlog)} skipped={self._frames_skipped}")
+        lines.append(f"rate_limit={self._rate_limit_bps/1024:.0f} kB/s tokens={self._rate_tokens/1024:.0f} kB")
         lines.append(f"frame_times={len(self._frame_times)} xfer_samples={len(self._xfer_samples)}")
         lines.append(f"last_frame_bytes={len(self.last_frame_bytes) if self.last_frame_bytes else 0}")
         lines.append(f"retro_mode={getattr(self.args,'retro_mode','none')} flicker_phase={getattr(self,'_flicker_phase',0)}")
@@ -4811,6 +4857,7 @@ def main() -> None:
     ap.add_argument("--sixel-dither", default="none", help="img2sixel dithering: auto, none, fs, atkinson, etc. (default: none)")
     ap.add_argument("--sixel-encoder", choices=["auto", "libsixel", "img2sixel"], default="auto", help="Sixel encoder: auto (prefer libsixel if available), libsixel, or img2sixel (default: auto)")
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
+    ap.add_argument("--max-kbps", type=float, default=500.0, help="Limit terminal output to N kB/s by dropping frames (default: 500; 0 = unlimited)")
     ap.add_argument("--retro-green", action="store_true", help="Retro monochrome green display mode")
     ap.add_argument("--retro-amber", action="store_true", help="Retro monochrome amber display mode")
     ap.add_argument("--profile", default=None, help="Profile directory (default: ~/.tchrome; existing ./.tchrome overrides; '.' uses ./.tchrome)")
