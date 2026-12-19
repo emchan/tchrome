@@ -174,7 +174,7 @@ options:
   --sixel-encoder {auto,libsixel,img2sixel}
                                SIXEL encoder backend (default: auto; prefers libsixel if available)
   --hq                         High quality: full sixel palette and auto dithering
-  --max-kbps N                 Limit terminal output to N kB/s by dropping frames (default: 500; 0 = unlimited)
+  --max-kbps N                 Limit terminal output to N kB/s by dropping frames (default: 0 = uncapped; click the status metric to toggle uncapped/2M/1M/500K)
   --retro-green                Retro monochrome green display mode
   --retro-amber                Retro monochrome amber display mode
   --profile PATH               Profile directory (default: ~/.tchrome; existing ./.tchrome overrides; '.' uses ./.tchrome)

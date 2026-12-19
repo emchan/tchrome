@@ -866,9 +866,9 @@ class BrowserApp:
         self._frames_skipped = 0
         # Output rate limit (bytes/sec) enforced by dropping frames.
         try:
-            self._rate_limit_bps = max(0.0, float(getattr(args, "max_kbps", 500.0))) * 1024.0
+            self._rate_limit_bps = max(0.0, float(getattr(args, "max_kbps", 0.0))) * 1024.0
         except Exception:
-            self._rate_limit_bps = 500.0 * 1024.0
+            self._rate_limit_bps = 0.0
         self._rate_tokens = self._rate_limit_bps
         self._rate_last = time.monotonic()
         self.needs_redraw = True
@@ -911,13 +911,20 @@ class BrowserApp:
         if avail_pixel_h < 64:
             avail_pixel_h = ts.pixel_h
             self.status_rows = 0
-        self.viewport_w = max(64, avail_pixel_w)
-        self.viewport_h = max(64, avail_pixel_h)
-        self.img_w = self.viewport_w
-        self.img_h = self.viewport_h
+        avail_pixel_w = max(64, avail_pixel_w)
+        avail_pixel_h = max(64, avail_pixel_h)
+        # Display area: the SIXEL image fills the terminal.
+        self.img_w = avail_pixel_w
+        self.img_h = avail_pixel_h
         self.img_origin_x = 0
         self.img_origin_y = 0
         self._content_rect = (0, 0, self.img_w, self.img_h)
+        # Render resolution: always 1080p tall; x recalculated from the
+        # terminal aspect ratio so the image scales without letterboxing.
+        target_h = 1080
+        target_w = int(round(target_h * avail_pixel_w / avail_pixel_h))
+        self.viewport_w = max(64, min(7680, target_w))
+        self.viewport_h = target_h
 
 
     def _prepare_nav_url(self, url: str) -> str:
@@ -1364,6 +1371,23 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             return True
         return False
 
+    def _cycle_rate_limit(self) -> None:
+        levels = [0.0, 2048.0, 1024.0, 500.0]  # kB/s: uncapped, 2M, 1M, 500K
+        cur = self._rate_limit_bps / 1024.0
+        idx = 0
+        for i, lv in enumerate(levels):
+            if abs(lv - cur) < 1.0:
+                idx = i
+                break
+        nxt = levels[(idx + 1) % len(levels)]
+        self._rate_limit_bps = nxt * 1024.0
+        self._rate_tokens = self._rate_limit_bps
+        self._rate_last = time.monotonic()
+        label = "uncapped" if nxt <= 0 else (f"{nxt:.0f} kB/s")
+        self.status_msg = f"rate limit: {label}"
+        tlog(f"rate limit toggled: {label}")
+        self._refresh_status()
+
     def _update_achievable_rate(self) -> None:
         cost = self._frame_cost_ema
         if getattr(self, "_gui_thread_mode", False):
@@ -1719,6 +1743,16 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
         quit_label = "Quit (q)"
         qidx = msg.find(quit_label)
         self._status_quit_range = (qidx + 1, qidx + len(quit_label)) if qidx >= 0 else None
+        # Metric slot (resolution/fps/kB/s/latency) is clickable: toggles rate limit.
+        if qidx >= 0:
+            mend = qidx - len(" | ")
+            mstart = mend - len(metric)
+            if mstart >= 0:
+                self._status_metric_range = (mstart + 1, mend)
+            else:
+                self._status_metric_range = None
+        else:
+            self._status_metric_range = None
         self._status_tab_ranges = []
         self._status_tab_close_ranges = []
         if tabs_str:
@@ -3438,6 +3472,10 @@ except Exception:
                     tlog("quit via status bar click")
                     self._request_quit()
                     return
+                mr = getattr(self, "_status_metric_range", None)
+                if mr and mr[0] <= col <= mr[1]:
+                    self._cycle_rate_limit()
+                    return
                 ur = getattr(self, "_status_url_range", None)
                 if ur and ur[0] <= col <= ur[1]:
                     if self._menu:
@@ -4857,7 +4895,7 @@ def main() -> None:
     ap.add_argument("--sixel-dither", default="none", help="img2sixel dithering: auto, none, fs, atkinson, etc. (default: none)")
     ap.add_argument("--sixel-encoder", choices=["auto", "libsixel", "img2sixel"], default="auto", help="Sixel encoder: auto (prefer libsixel if available), libsixel, or img2sixel (default: auto)")
     ap.add_argument("--hq", action="store_true", help="High quality: use full sixel palette and auto dithering (old behavior)")
-    ap.add_argument("--max-kbps", type=float, default=500.0, help="Limit terminal output to N kB/s by dropping frames (default: 500; 0 = unlimited)")
+    ap.add_argument("--max-kbps", type=float, default=0.0, help="Limit terminal output to N kB/s by dropping frames (default: 0 = uncapped; click the status metric to toggle)")
     ap.add_argument("--retro-green", action="store_true", help="Retro monochrome green display mode")
     ap.add_argument("--retro-amber", action="store_true", help="Retro monochrome amber display mode")
     ap.add_argument("--profile", default=None, help="Profile directory (default: ~/.tchrome; existing ./.tchrome overrides; '.' uses ./.tchrome)")
