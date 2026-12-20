@@ -4115,6 +4115,33 @@ except Exception:
         except Exception:
             return None
 
+    def _download_record(self, ok: bool, url: str, path: str = "", detail: str = "") -> None:
+        """Log a download result: successes to downloads.log, failures to failed.log."""
+        name = "downloads.log" if ok else "failed.log"
+        try:
+            with open(profile_path(name), "a", encoding="utf-8") as f:
+                f.write(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{'ok' if ok else 'failed'}\t{url}\t{path}\t{detail}\n"
+                )
+        except Exception:
+            pass
+
+    def _find_previous_download(self, url: str) -> Optional[str]:
+        """Return a logged path if url was already downloaded successfully."""
+        if not url:
+            return None
+        try:
+            with open(profile_path("downloads.log"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 4 and parts[2] == url:
+                        path = parts[3]
+                        if not path or os.path.exists(path):
+                            return path or "(logged)"
+        except Exception:
+            pass
+        return None
+
     async def _download_largest_image(self, page_url: str) -> None:
         import urllib.parse, urllib.request
         if not self.cdp:
@@ -4156,6 +4183,12 @@ except Exception:
             src = urllib.parse.urljoin(page_url or self.url, src)
         except Exception:
             pass
+        prev = self._find_previous_download(src)
+        if prev:
+            self.status_msg = "DL image: already downloaded"
+            self._refresh_status()
+            tlog(f"image download skipped (already downloaded): {src} -> {prev}")
+            return
         os.makedirs("downloads", exist_ok=True)
         page_title = ""
         try:
@@ -4187,10 +4220,12 @@ except Exception:
             return len(data)
         try:
             n = await asyncio.to_thread(_do)
+            self._download_record(True, src, os.path.abspath(out_path), f"{n} bytes")
             self.status_msg = f"DL image: done ({n//1024} KB)"
             self._refresh_status()
         except Exception as e:
             tlog(f"image download failed: {e}")
+            self._download_record(False, src, os.path.abspath(out_path), str(e))
             self.status_msg = f"DL image: failed ({e})"
             self._refresh_status()
 
@@ -4330,6 +4365,13 @@ except Exception:
             try:
                 target = candidates[0]
                 tlog(f"download target selected: {target} cookies={'yes' if cookies_path else 'no'} prefer_any={prefer_any}")
+                prev = self._find_previous_download(target)
+                if prev:
+                    self.status_msg = "DL videos: already downloaded"
+                    self._refresh_status()
+                    tlog(f"download skipped (already downloaded): {target} -> {prev}")
+                    _cleanup_cookies()
+                    return
 
                 if self.url != page_url:
                     self.status_msg = "DL videos: cancelled (page navigated)"
@@ -4425,8 +4467,8 @@ except Exception:
                         pass
                     if rc == 0:
                         # Convert downloaded GIF to MP4 (FILE.gif.mp4)
+                        downloaded = None
                         try:
-                            downloaded = None
                             for ol in reversed(output_lines):
                                 m2 = re.search(r'Destination:\s+(.+)$', ol)
                                 if m2:
@@ -4461,12 +4503,14 @@ except Exception:
                                             tlog(f"gif converted: {downloaded} -> {mp4} (deleted gif)")
                                         except Exception as _de:
                                             tlog(f"gif converted but delete failed: {downloaded} err={_de}")
+                                        downloaded = mp4
                                     else:
                                         tlog(f"gif convert failed rc={p.returncode}: {downloaded}")
                                 else:
                                     tlog("gif convert skipped: ffmpeg not found")
                         except Exception as _e:
                             tlog(f"gif convert err: {_e}")
+                        self._download_record(True, target, os.path.abspath(downloaded) if downloaded else "", "yt-dlp")
                         self.status_msg = "DL videos: done"
                         self._refresh_status()
                         _cleanup_cookies()
@@ -4475,6 +4519,7 @@ except Exception:
                     if not prefer_any and cmd is cmds[0]:
                         self.status_msg = "DL videos: 720p unavailable, trying any size..."
                         self._refresh_status()
+                self._download_record(False, target, "", err)
                 self.status_msg = f"DL videos: {err}"
                 self._refresh_status()
                 _cleanup_cookies()
