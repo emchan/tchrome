@@ -5,3 +5,8 @@ downloads/
 yt-dlp.log
 tchrome.log
 mouse.log
+cdp.diff
+tchrome-debug.log
+tchrome-layout.log
+tchrome-pyspy-*.svg
+tchrome-faulthandler.log
