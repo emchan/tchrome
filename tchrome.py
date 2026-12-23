@@ -871,6 +871,7 @@ class BrowserApp:
             self._rate_limit_bps = 0.0
         self._rate_tokens = self._rate_limit_bps
         self._rate_last = time.monotonic()
+        self._pending_redraw = False
         self.needs_redraw = True
         self.url = args.url
         self.title = ""
@@ -1412,21 +1413,24 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                     except Exception:
                         pass
 
-    async def _handle_frame(self, b64: str) -> None:
+    async def _handle_frame(self, b64: str, force: bool = False) -> None:
         if self.frame_lock.locked():
+            self._pending_redraw = True
             return  # drop frame if busy
         # If terminal output is backed up, skip: the achievable rate is
         # limited by the slowest stage (encode or terminal write).
-        if getattr(self, "_gui_thread_mode", False) and self._out_q.qsize() >= 2:
+        if not force and getattr(self, "_gui_thread_mode", False) and self._out_q.qsize() >= 2:
             self._frames_skipped += 1
+            self._pending_redraw = True
             return
         async with self.frame_lock:
             t_frame_start = time.monotonic()
             # Rate limit: estimate with the previous frame size before paying
             # the encode cost; drop the frame if the budget is exhausted.
             est = len(self.last_frame_bytes or b"") or 65536
-            if not self._rate_check(est):
+            if not force and not self._rate_check(est):
                 self._frames_skipped += 1
+                self._pending_redraw = True
                 return
             try:
                 raw = base64.b64decode(b64)
@@ -1485,8 +1489,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
                 self._content_rect = content_rect
                 if frame_hash is not None:
                     self._last_frame_hash = frame_hash
-                if not self._rate_check(len(sixel), consume=True):
+                if not force and not self._rate_check(len(sixel), consume=True):
                     self._frames_skipped += 1
+                    self._pending_redraw = True
                     return
                 self.last_frame_bytes = sixel
                 self._draw_frame(sixel)
@@ -2453,6 +2458,9 @@ img{{max-width:100%}} h1,h2{{border-bottom:1px solid #eee;padding-bottom:.3em}}
             target = idx - 1 if direction == "back" else idx + 1
             if 0 <= target < len(entries):
                 await self.send("Page.navigateToHistoryEntry", {"entryId": entries[target]["id"]})
+                # History restore may not repaint via screencast; make sure a
+                # final screenshot is drawn once the page settles.
+                self._pending_redraw = True
             else:
                 self.status_msg = f"No {direction}"
                 out = bytearray()
@@ -4042,6 +4050,24 @@ except Exception:
             last_layout = cur_layout
             await self._apply_layout_change(force=True)
 
+    async def _force_redraw(self) -> None:
+        """Capture a fresh screenshot and draw it when frames were dropped."""
+        if not self.cdp or self.frame_lock.locked():
+            self._pending_redraw = True
+            return
+        try:
+            self._last_frame_hash = None
+            r = await self.send("Page.captureScreenshot", {
+                "format": "jpeg",
+                "quality": self.args.quality,
+            }, timeout=10)
+            data = r.get("data")
+            if data:
+                await self._handle_frame(data, force=True)
+                tlog("forced redraw after dropped frames")
+        except Exception as e:
+            tlog(f"force redraw failed: {e}")
+
     async def _status_tick_loop(self) -> None:
         while self.running:
             try:
@@ -4050,6 +4076,10 @@ except Exception:
                 pass
             if not self.running:
                 break
+            # If frames were dropped and the stream went quiet, force a redraw.
+            if self._pending_redraw and (time.monotonic() - self._last_frame_draw) > 0.5:
+                self._pending_redraw = False
+                asyncio.create_task(self._force_redraw())
             if self.status_rows > 0 and not self._menu:
                 try:
                     self._refresh_status()
